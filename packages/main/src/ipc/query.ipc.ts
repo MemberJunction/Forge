@@ -4,7 +4,8 @@
 
 import { dialog } from 'electron';
 import * as fs from 'fs';
-import { IPC_CHANNELS } from '@mj-forge/shared';
+import { buildSqlInsertStatements, IPC_CHANNELS } from '@mj-forge/shared';
+import { getDialect } from '../services/sql/dialect';
 import { SQLConverterService, type ConversionResult } from '../services/sql/sql-converter';
 import type {
   QueryRequest,
@@ -309,25 +310,15 @@ function exportToJson(resultSet: ResultSet, options: ExportOptions): string {
 }
 
 /**
- * Export result set to SQL INSERT statements
+ * Export result set to SQL INSERT statements using the target engine's dialect
+ * (or ANSI-standard SQL when no engine is specified).
  */
-function exportToSql(resultSet: ResultSet, options: ExportOptions): string {
+export function exportToSql(resultSet: ResultSet, options: ExportOptions): string {
   const tableName = options.tableName || 'TableName';
-  const lines: string[] = [];
-
-  for (const row of resultSet.rows) {
-    const columns = resultSet.columns.map(col => `[${col.name}]`).join(', ');
-    const values = resultSet.columns
-      .map(col => {
-        const value = row[col.name];
-        return formatSqlValue(value, col.type);
-      })
-      .join(', ');
-
-    lines.push(`INSERT INTO [${tableName}] (${columns}) VALUES (${values});`);
+  if (options.engine) {
+    return getDialect(options.engine).buildInsertStatements(tableName, resultSet);
   }
-
-  return lines.join('\n');
+  return buildSqlInsertStatements(tableName, resultSet);
 }
 
 /**
@@ -360,48 +351,4 @@ function formatValue(value: unknown): string {
     return JSON.stringify(value);
   }
   return String(value);
-}
-
-/**
- * Format a value for SQL INSERT statement
- */
-function formatSqlValue(value: unknown, dataType: string): string {
-  if (value === null || value === undefined) {
-    return 'NULL';
-  }
-
-  const lowerType = dataType.toLowerCase();
-
-  // Numeric types
-  if (
-    lowerType.includes('int') ||
-    lowerType.includes('decimal') ||
-    lowerType.includes('numeric') ||
-    lowerType.includes('float') ||
-    lowerType.includes('real') ||
-    lowerType.includes('money') ||
-    lowerType.includes('bit')
-  ) {
-    return String(value);
-  }
-
-  // Date types
-  if (lowerType.includes('date') || lowerType.includes('time')) {
-    if (value instanceof Date) {
-      return `'${value.toISOString()}'`;
-    }
-    return `'${String(value).replace(/'/g, "''")}'`;
-  }
-
-  // Binary types
-  if (lowerType.includes('binary') || lowerType.includes('varbinary')) {
-    // Assume hex string or Buffer
-    if (Buffer.isBuffer(value)) {
-      return `0x${value.toString('hex').toUpperCase()}`;
-    }
-    return `0x${String(value)}`;
-  }
-
-  // String types (default)
-  return `N'${String(value).replace(/'/g, "''")}'`;
 }

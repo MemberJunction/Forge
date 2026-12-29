@@ -605,6 +605,30 @@ describe('dialect cross-engine consistency', () => {
     expect(mssql.escapeString(input)).toBe(pg.escapeString(input));
     expect(pg.escapeString(input)).toBe(mysql.escapeString(input));
   });
+
+  it('generates engine-specific INSERT statements via buildInsertStatements', () => {
+    const resultSet = {
+      columns: [
+        { name: 'id', type: 'int' },
+        { name: 'name', type: 'varchar' },
+        { name: 'active', type: 'boolean' },
+      ],
+      rows: [{ id: 1, name: "O'Brien", active: true }],
+    };
+
+    expect(mssql.buildInsertStatements('Users', resultSet)).toBe(
+      `INSERT INTO [Users] ([id], [name], [active]) VALUES (1, N'O''Brien', 1);`
+    );
+    expect(pg.buildInsertStatements('users', resultSet)).toBe(
+      `INSERT INTO "users" ("id", "name", "active") VALUES (1, 'O''Brien', TRUE);`
+    );
+    expect(mysql.buildInsertStatements('users', resultSet)).toBe(
+      "INSERT INTO `users` (`id`, `name`, `active`) VALUES (1, 'O''Brien', TRUE);"
+    );
+    expect(getDialect('postgresql', 'dsql').buildInsertStatements('users', resultSet)).toBe(
+      `INSERT INTO "users" ("id", "name", "active") VALUES (1, 'O''Brien', TRUE);`
+    );
+  });
 });
 
 describe('getDialect factory — variants', () => {
