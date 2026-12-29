@@ -30,6 +30,7 @@ const NUMERIC_SQL_TYPES = new Set([
   'serial4',
   'serial8',
   'decimal',
+  'newdecimal',
   'numeric',
   'float',
   'float4',
@@ -42,19 +43,272 @@ const NUMERIC_SQL_TYPES = new Set([
 ]);
 
 const NUMERIC_LITERAL_RE = /^-?\d+(?:\.\d+)?$/;
+const PG_ARRAY_NEEDS_QUOTE_RE = /[\s{},"\\]/;
+
+const PG_INTERVAL_UNITS = new Set([
+  'years',
+  'months',
+  'days',
+  'hours',
+  'minutes',
+  'seconds',
+  'milliseconds',
+]);
+
+const PG_INTERVAL_ORDERED_UNITS = ['years', 'months', 'days', 'hours', 'minutes'] as const;
 
 function normalizeSqlType(dataType: string): string {
   return dataType
     .trim()
     .toLowerCase()
-    .replace(/\(.*\)/, '')
+    .replace(/\([^)]*\)/g, '')
+    .replace(/\s+/g, ' ')
     .replace(/\s+(?:unsigned|signed)$/, '')
     .trim();
 }
 
-function isNumericSqlType(dataType?: string): boolean {
-  if (!dataType) return false;
-  return NUMERIC_SQL_TYPES.has(normalizeSqlType(dataType));
+function isNumericSqlType(normalizedType?: string): boolean {
+  if (!normalizedType) return false;
+  return NUMERIC_SQL_TYPES.has(normalizedType);
+}
+
+function isMySqlDateOnlyType(normalizedType?: string): boolean {
+  return normalizedType === 'date' || normalizedType === 'newdate';
+}
+
+function isPgDateOnlyType(normalizedType?: string): boolean {
+  return normalizedType === 'date';
+}
+
+function isPgLocalTimestampType(normalizedType?: string): boolean {
+  return normalizedType === 'timestamp' || normalizedType === 'timestamp without time zone';
+}
+
+function isPgJsonType(normalizedType?: string): boolean {
+  return normalizedType === 'json' || normalizedType === 'jsonb';
+}
+
+function isParsedJsonColumn(engine?: DatabaseEngine | null, normalizedType?: string): boolean {
+  if (!normalizedType) return false;
+  if (engine === 'postgresql') return isPgJsonType(normalizedType);
+  if (engine === 'mysql') return normalizedType === 'json';
+  return false;
+}
+
+function isPgIntervalType(normalizedType?: string): boolean {
+  if (!normalizedType) return false;
+  return normalizedType === 'interval' || normalizedType.startsWith('interval ');
+}
+
+function isPgPointType(normalizedType?: string): boolean {
+  return normalizedType === 'point';
+}
+
+function isPgCircleType(normalizedType?: string): boolean {
+  return normalizedType === 'circle';
+}
+
+function getPgArrayElementType(normalizedType?: string): string | undefined {
+  if (!normalizedType) return undefined;
+  if (normalizedType.endsWith('[]')) {
+    return normalizedType.replace(/(?:\[\])+$/, '').trim();
+  }
+  if (normalizedType.startsWith('_') && normalizedType.length > 1) {
+    return normalizedType.slice(1);
+  }
+  return undefined;
+}
+
+function pad2(n: number): string {
+  return String(n).padStart(2, '0');
+}
+
+function pad4(n: number): string {
+  return String(n).padStart(4, '0');
+}
+
+function formatLocalDate(date: Date): string {
+  const year = date.getFullYear();
+  const month = pad2(date.getMonth() + 1);
+  const day = pad2(date.getDate());
+  if (year <= 0) {
+    return `${pad4(1 - year)}-${month}-${day} BC`;
+  }
+  return `${pad4(year)}-${month}-${day}`;
+}
+
+function formatLocalDateTime(date: Date): string {
+  const year = date.getFullYear();
+  const month = pad2(date.getMonth() + 1);
+  const day = pad2(date.getDate());
+  const hours = pad2(date.getHours());
+  const minutes = pad2(date.getMinutes());
+  const seconds = pad2(date.getSeconds());
+  const ms = date.getMilliseconds();
+  const frac = ms !== 0 ? `.${String(ms).padStart(3, '0')}` : '';
+  if (year <= 0) {
+    return `${pad4(1 - year)}-${month}-${day} ${hours}:${minutes}:${seconds}${frac} BC`;
+  }
+  return `${pad4(year)}-${month}-${day} ${hours}:${minutes}:${seconds}${frac}`;
+}
+
+function formatDateText(
+  date: Date,
+  engine?: DatabaseEngine | null,
+  normalizedType?: string
+): string {
+  if (engine === 'mysql') {
+    return isMySqlDateOnlyType(normalizedType) ? formatLocalDate(date) : formatLocalDateTime(date);
+  }
+  if (engine === 'postgresql') {
+    if (isPgDateOnlyType(normalizedType)) {
+      return formatLocalDate(date);
+    }
+    if (isPgLocalTimestampType(normalizedType)) {
+      return formatLocalDateTime(date);
+    }
+  }
+  return date.toISOString();
+}
+
+function hasToPostgresMethod(value: object): boolean {
+  return typeof (value as { toPostgres?: unknown }).toPostgres === 'function';
+}
+
+function isPgIntervalShape(value: Record<string, unknown>, allowEmpty: boolean): boolean {
+  const keys = Object.keys(value);
+  if (keys.length === 0) return allowEmpty;
+  return keys.every(
+    key =>
+      PG_INTERVAL_UNITS.has(key) &&
+      typeof value[key] === 'number' &&
+      Number.isFinite(value[key] as number)
+  );
+}
+
+function isPgIntervalValue(
+  value: object,
+  normalizedType?: string
+): value is Record<string, unknown> {
+  const record = value as Record<string, unknown>;
+  if (isPgIntervalType(normalizedType)) {
+    return true;
+  }
+  if (hasToPostgresMethod(value) && isPgIntervalShape(record, true)) {
+    return true;
+  }
+  return isPgIntervalShape(record, false);
+}
+
+function formatPgInterval(value: Record<string, unknown>): string {
+  const parts: string[] = [];
+  for (const unit of PG_INTERVAL_ORDERED_UNITS) {
+    const num = value[unit];
+    if (typeof num === 'number' && Number.isFinite(num) && num !== 0) {
+      parts.push(`${num} ${unit}`);
+    }
+  }
+  const rawSeconds =
+    typeof value['seconds'] === 'number' && Number.isFinite(value['seconds'])
+      ? (value['seconds'] as number)
+      : 0;
+  const rawMs =
+    typeof value['milliseconds'] === 'number' && Number.isFinite(value['milliseconds'])
+      ? (value['milliseconds'] as number)
+      : 0;
+  if (rawSeconds !== 0 || rawMs !== 0) {
+    if (rawMs !== 0) {
+      const total = (rawSeconds + rawMs / 1000)
+        .toFixed(6)
+        .replace(/\.0+$/, '')
+        .replace(/(\.\d*?)0+$/, '$1');
+      parts.push(`${total} seconds`);
+    } else {
+      parts.push(`${rawSeconds} seconds`);
+    }
+  }
+  return parts.length > 0 ? parts.join(' ') : '0';
+}
+
+function isPgPointObject(value: object): value is { x: number; y: number } {
+  const record = value as Record<string, unknown>;
+  return (
+    typeof record['x'] === 'number' &&
+    Number.isFinite(record['x']) &&
+    typeof record['y'] === 'number' &&
+    Number.isFinite(record['y'])
+  );
+}
+
+function isPgCircleObject(value: object): value is { x: number; y: number; radius: number } {
+  const record = value as Record<string, unknown>;
+  return (
+    isPgPointObject(value) &&
+    typeof record['radius'] === 'number' &&
+    Number.isFinite(record['radius'])
+  );
+}
+
+function formatPgArrayScalar(text: string): string {
+  if (text.length === 0 || text.toUpperCase() === 'NULL' || PG_ARRAY_NEEDS_QUOTE_RE.test(text)) {
+    const escaped = text.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+    return `"${escaped}"`;
+  }
+  return text;
+}
+
+function formatPgArrayElement(element: unknown, elementType?: string): string {
+  if (element === null || element === undefined) {
+    return 'NULL';
+  }
+  if (isPgJsonType(elementType)) {
+    if (typeof element === 'number' && !Number.isFinite(element)) {
+      return 'NULL';
+    }
+    const jsonText = typeof element === 'bigint' ? String(element) : JSON.stringify(element);
+    return formatPgArrayScalar(jsonText);
+  }
+  if (Array.isArray(element)) {
+    return formatPgArrayBody(element, elementType);
+  }
+  if (typeof element === 'number') {
+    return Number.isFinite(element) ? String(element) : 'NULL';
+  }
+  if (typeof element === 'bigint') {
+    return String(element);
+  }
+  if (typeof element === 'boolean') {
+    return element ? 'true' : 'false';
+  }
+  if (element instanceof Date) {
+    if (Number.isNaN(element.getTime())) {
+      return 'NULL';
+    }
+    return formatPgArrayScalar(formatDateText(element, 'postgresql', elementType));
+  }
+  if (element instanceof Uint8Array) {
+    return formatPgArrayScalar(`\\x${bytesToHex(element)}`);
+  }
+  if (typeof element === 'string') {
+    return formatPgArrayScalar(element);
+  }
+  if (typeof element === 'object') {
+    if (isPgIntervalValue(element, elementType)) {
+      return formatPgArrayScalar(formatPgInterval(element));
+    }
+    if (isPgPointType(elementType) && isPgPointObject(element)) {
+      return formatPgArrayScalar(`(${element.x},${element.y})`);
+    }
+    if (isPgCircleType(elementType) && isPgCircleObject(element)) {
+      return formatPgArrayScalar(`<(${element.x},${element.y}),${element.radius}>`);
+    }
+    return formatPgArrayScalar(JSON.stringify(element));
+  }
+  return formatPgArrayScalar(String(element));
+}
+
+function formatPgArrayBody(values: ReadonlyArray<unknown>, elementType?: string): string {
+  return `{${values.map(el => formatPgArrayElement(el, elementType)).join(',')}}`;
 }
 
 function bytesToHex(bytes: Uint8Array): string {
@@ -152,6 +406,19 @@ export function formatSqlValue(
     return 'NULL';
   }
 
+  const normalizedType = dataType ? normalizeSqlType(dataType) : undefined;
+
+  // Drivers like pg (json/jsonb) and mysql2 (json) run JSON.parse on JSON
+  // columns, so even scalar strings, numbers, and booleans must be re-encoded
+  // as JSON text inside a SQL string literal.
+  if (isParsedJsonColumn(engine, normalizedType)) {
+    if (typeof value === 'number' && !Number.isFinite(value)) {
+      return 'NULL';
+    }
+    const jsonText = typeof value === 'bigint' ? String(value) : JSON.stringify(value);
+    return formatSqlStringLiteral(jsonText, engine);
+  }
+
   if (typeof value === 'number') {
     return Number.isFinite(value) ? String(value) : 'NULL';
   }
@@ -165,7 +432,10 @@ export function formatSqlValue(
   }
 
   if (value instanceof Date) {
-    return Number.isNaN(value.getTime()) ? 'NULL' : `'${value.toISOString()}'`;
+    if (Number.isNaN(value.getTime())) {
+      return 'NULL';
+    }
+    return `'${formatDateText(value, engine, normalizedType)}'`;
   }
 
   if (value instanceof Uint8Array) {
@@ -175,13 +445,29 @@ export function formatSqlValue(
   if (typeof value === 'string') {
     // Drivers like node-postgres return numeric/bigint columns as strings to
     // preserve arbitrary precision; emit them unquoted only when strictly numeric.
-    if (isNumericSqlType(dataType) && NUMERIC_LITERAL_RE.test(value.trim())) {
+    if (isNumericSqlType(normalizedType) && NUMERIC_LITERAL_RE.test(value.trim())) {
       return value.trim();
     }
     return formatSqlStringLiteral(value, engine);
   }
 
+  if (engine === 'postgresql' && Array.isArray(value)) {
+    const elementType = getPgArrayElementType(normalizedType);
+    return formatSqlStringLiteral(formatPgArrayBody(value, elementType), 'postgresql');
+  }
+
   if (typeof value === 'object') {
+    if (engine === 'postgresql') {
+      if (isPgIntervalValue(value, normalizedType)) {
+        return formatSqlStringLiteral(formatPgInterval(value), 'postgresql');
+      }
+      if (isPgPointType(normalizedType) && isPgPointObject(value)) {
+        return formatSqlStringLiteral(`(${value.x},${value.y})`, 'postgresql');
+      }
+      if (isPgCircleType(normalizedType) && isPgCircleObject(value)) {
+        return formatSqlStringLiteral(`<(${value.x},${value.y}),${value.radius}>`, 'postgresql');
+      }
+    }
     return formatSqlStringLiteral(JSON.stringify(value), engine);
   }
 
@@ -193,13 +479,15 @@ export function formatSqlValue(
  */
 export function buildSqlInsertStatement(
   tableName: string,
-  columns: ReadonlyArray<Pick<ColumnMetadata, 'name' | 'type'>>,
+  columns: ReadonlyArray<Pick<ColumnMetadata, 'name' | 'type' | 'dataType'>>,
   row: Record<string, unknown>,
   engine?: DatabaseEngine | null
 ): string {
   const quotedTable = quoteSqlIdentifier(tableName, engine);
   const quotedColumns = columns.map(col => quoteSqlIdentifier(col.name, engine)).join(', ');
-  const values = columns.map(col => formatSqlValue(row[col.name], engine, col.type)).join(', ');
+  const values = columns
+    .map(col => formatSqlValue(row[col.name], engine, col.type || col.dataType))
+    .join(', ');
 
   return `INSERT INTO ${quotedTable} (${quotedColumns}) VALUES (${values});`;
 }

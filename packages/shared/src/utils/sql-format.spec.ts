@@ -98,11 +98,188 @@ describe('formatSqlValue', () => {
   });
 
   it('handles Date instances including invalid dates', () => {
-    const dt = new Date('2026-01-15T12:30:00.000Z');
-    expect(formatSqlValue(dt, 'mssql')).toBe("'2026-01-15T12:30:00.000Z'");
-    expect(formatSqlValue(dt, 'postgresql')).toBe("'2026-01-15T12:30:00.000Z'");
-    expect(formatSqlValue(dt, 'mysql')).toBe("'2026-01-15T12:30:00.000Z'");
+    const utcDate = new Date('2026-01-15T12:30:00.000Z');
+    expect(formatSqlValue(utcDate, 'mssql')).toBe("'2026-01-15T12:30:00.000Z'");
+    expect(formatSqlValue(utcDate, 'postgresql')).toBe("'2026-01-15T12:30:00.000Z'");
+    expect(formatSqlValue(utcDate, 'postgresql', 'timestamptz')).toBe("'2026-01-15T12:30:00.000Z'");
+    expect(formatSqlValue(utcDate, 'postgresql', 'timestamp with time zone')).toBe(
+      "'2026-01-15T12:30:00.000Z'"
+    );
     expect(formatSqlValue(new Date('invalid'), 'postgresql')).toBe('NULL');
+    expect(formatSqlValue(new Date('invalid'), 'mysql')).toBe('NULL');
+  });
+
+  it('formats MySQL DATE, DATETIME, and TIMESTAMP values from local components without ISO T/Z suffix', () => {
+    const dateOnly = new Date(2026, 0, 15);
+    const dateTime = new Date(2026, 0, 15, 12, 30, 45);
+    const dateTimeFrac = new Date(2026, 0, 15, 12, 30, 45, 75);
+    const timestamp = new Date(2026, 0, 15, 8, 5, 9);
+    const timestampFrac = new Date(2026, 0, 15, 8, 5, 9, 500);
+
+    expect(formatSqlValue(dateOnly, 'mysql', 'date')).toBe("'2026-01-15'");
+    expect(formatSqlValue(dateOnly, 'mysql', 'newdate')).toBe("'2026-01-15'");
+    expect(formatSqlValue(dateTime, 'mysql', 'datetime')).toBe("'2026-01-15 12:30:45'");
+    expect(formatSqlValue(dateTimeFrac, 'mysql', 'datetime(3)')).toBe("'2026-01-15 12:30:45.075'");
+    expect(formatSqlValue(timestamp, 'mysql', 'timestamp')).toBe("'2026-01-15 08:05:09'");
+    expect(formatSqlValue(timestampFrac, 'mysql', 'timestamp(6)')).toBe(
+      "'2026-01-15 08:05:09.500'"
+    );
+    // Even without column metadata, MySQL must never emit an ISO 'T...Z' literal
+    expect(formatSqlValue(dateTime, 'mysql')).toBe("'2026-01-15 12:30:45'");
+  });
+
+  it('preserves local date and timestamp values for PostgreSQL and MySQL under a non-UTC TZ', () => {
+    const previousTz = process.env.TZ;
+    process.env.TZ = 'Asia/Tokyo';
+    try {
+      // Confirm the process actually reflects UTC+9 (Asia/Tokyo = -540 min offset)
+      const pgDate = new Date(2026, 0, 15);
+      expect(pgDate.getTimezoneOffset()).toBe(-540);
+      expect(pgDate.toISOString()).toBe('2026-01-14T15:00:00.000Z');
+
+      const pgTimestamp = new Date(2026, 0, 15, 9, 30, 0);
+      expect(pgTimestamp.toISOString()).toBe('2026-01-15T00:30:00.000Z');
+
+      const pgTimestampFrac = new Date(2026, 0, 15, 9, 30, 0, 250);
+      const pgTimestamptz = new Date('2026-01-15T00:30:00.000Z');
+
+      expect(formatSqlValue(pgDate, 'postgresql', 'date')).toBe("'2026-01-15'");
+      expect(formatSqlValue(pgTimestamp, 'postgresql', 'timestamp')).toBe("'2026-01-15 09:30:00'");
+      expect(formatSqlValue(pgTimestamp, 'postgresql', 'timestamp without time zone')).toBe(
+        "'2026-01-15 09:30:00'"
+      );
+      expect(formatSqlValue(pgTimestampFrac, 'postgresql', 'timestamp(6) without time zone')).toBe(
+        "'2026-01-15 09:30:00.250'"
+      );
+      expect(formatSqlValue(pgTimestamptz, 'postgresql', 'timestamptz')).toBe(
+        "'2026-01-15T00:30:00.000Z'"
+      );
+
+      // MySQL local Dates constructed by mysql2 under Asia/Tokyo must not shift to UTC either
+      const mysqlDateTime = new Date('2026-01-15 12:30:00');
+      expect(formatSqlValue(pgDate, 'mysql', 'date')).toBe("'2026-01-15'");
+      expect(formatSqlValue(mysqlDateTime, 'mysql', 'datetime')).toBe("'2026-01-15 12:30:00'");
+      expect(formatSqlValue(mysqlDateTime, 'mysql', 'timestamp')).toBe("'2026-01-15 12:30:00'");
+    } finally {
+      if (previousTz === undefined) {
+        delete process.env.TZ;
+      } else {
+        process.env.TZ = previousTz;
+      }
+    }
+  });
+
+  it('formats PostgreSQL json and jsonb columns via JSON.stringify including scalars', () => {
+    expect(formatSqlValue('abc', 'postgresql', 'jsonb')).toBe(`'"abc"'`);
+    expect(formatSqlValue('abc', 'postgresql', 'json')).toBe(`'"abc"'`);
+    expect(formatSqlValue('O\'Brien "hi"', 'postgresql', 'jsonb')).toBe(`'"O''Brien \\"hi\\""'`);
+    expect(formatSqlValue(42, 'postgresql', 'jsonb')).toBe("'42'");
+    expect(formatSqlValue(true, 'postgresql', 'jsonb')).toBe("'true'");
+    expect(formatSqlValue(false, 'postgresql', 'json')).toBe("'false'");
+    expect(formatSqlValue([1, 'a', true, null], 'postgresql', 'jsonb')).toBe(`'[1,"a",true,null]'`);
+    expect(formatSqlValue({ key: "val'ue" }, 'postgresql', 'jsonb')).toBe(`'{"key":"val''ue"}'`);
+    expect(formatSqlValue(null, 'postgresql', 'jsonb')).toBe('NULL');
+  });
+
+  it('formats MySQL json columns via JSON.stringify including scalars', () => {
+    expect(formatSqlValue('abc', 'mysql', 'json')).toBe(`'"abc"'`);
+    expect(formatSqlValue(42, 'mysql', 'json')).toBe("'42'");
+    expect(formatSqlValue(true, 'mysql', 'json')).toBe("'true'");
+    expect(formatSqlValue([1, 2], 'mysql', 'json')).toBe("'[1,2]'");
+    expect(formatSqlValue({ path: 'C:\\a' }, 'mysql', 'json')).toBe(`'{"path":"C:\\\\\\\\a"}'`);
+  });
+
+  it('formats PostgreSQL array literals with proper element escaping', () => {
+    expect(formatSqlValue([1, 2], 'postgresql', 'int4[]')).toBe("'{1,2}'");
+    expect(formatSqlValue([1, 2], 'postgresql', 'oid:1007')).toBe("'{1,2}'");
+    expect(formatSqlValue([1, null, 3], 'postgresql', 'int4[]')).toBe("'{1,NULL,3}'");
+    expect(formatSqlValue([], 'postgresql', 'int4[]')).toBe("'{}'");
+    expect(
+      formatSqlValue(
+        [
+          [1, 2],
+          [3, null],
+        ],
+        'postgresql',
+        'int4[]'
+      )
+    ).toBe("'{{1,2},{3,NULL}}'");
+
+    expect(formatSqlValue(['a', 'b'], 'postgresql', 'text[]')).toBe("'{a,b}'");
+    expect(formatSqlValue(['a', 'b'], 'postgresql', 'oid:1009')).toBe("'{a,b}'");
+    expect(
+      formatSqlValue(
+        ['hello world', 'a,b', 'c"d', 'e\\f', '', 'NULL', null, "O'Brien", '{braces}'],
+        'postgresql',
+        'text[]'
+      )
+    ).toBe(`'{"hello world","a,b","c\\"d","e\\\\f","","NULL",NULL,O''Brien,"{braces}"}'`);
+
+    expect(formatSqlValue([true, false, null], 'postgresql', 'boolean[]')).toBe(
+      "'{true,false,NULL}'"
+    );
+    expect(
+      formatSqlValue([new Uint8Array([0xde, 0xad, 0xbe, 0xef]), null], 'postgresql', 'bytea[]')
+    ).toBe(`'{"\\\\xDEADBEEF",NULL}'`);
+    expect(formatSqlValue([{ a: 1 }, 'hi', 42, true, [1, 2], null], 'postgresql', 'jsonb[]')).toBe(
+      `'{"{\\"a\\":1}","\\"hi\\"",42,true,"[1,2]",NULL}'`
+    );
+    expect(formatSqlValue([new Date(2026, 0, 15), null], 'postgresql', 'date[]')).toBe(
+      "'{2026-01-15,NULL}'"
+    );
+    expect(
+      formatSqlValue([new Date(2026, 0, 15, 9, 30, 0), null], 'postgresql', 'timestamp[]')
+    ).toBe(`'{"2026-01-15 09:30:00",NULL}'`);
+    expect(
+      formatSqlValue([new Date('2026-01-15T09:30:00.000Z'), null], 'postgresql', 'timestamptz[]')
+    ).toBe("'{2026-01-15T09:30:00.000Z,NULL}'");
+  });
+
+  it('formats PostgreSQL interval objects as interval text (live and IPC-cloned)', () => {
+    // Plain object (as received in renderer after Electron IPC structured clone)
+    expect(formatSqlValue({ days: 1, hours: 2 }, 'postgresql', 'interval')).toBe(
+      "'1 days 2 hours'"
+    );
+    // Live PostgresInterval-like instance with toPostgres()
+    const liveInterval = Object.assign(
+      { days: 1, hours: 2 },
+      { toPostgres: () => '2 hours 1 days' }
+    );
+    expect(formatSqlValue(liveInterval, 'postgresql', 'interval')).toBe("'1 days 2 hours'");
+    // Zero interval (postgres-interval returns {})
+    expect(formatSqlValue({}, 'postgresql', 'interval')).toBe("'0'");
+    // Full negative + fractional interval
+    expect(
+      formatSqlValue(
+        {
+          years: -1,
+          months: -2,
+          days: -3,
+          hours: -4,
+          minutes: -5,
+          seconds: -6,
+          milliseconds: -123.456,
+        },
+        'postgresql',
+        'interval'
+      )
+    ).toBe("'-1 years -2 months -3 days -4 hours -5 minutes -6.123456 seconds'");
+    // Sub-second only interval
+    expect(formatSqlValue({ milliseconds: -500 }, 'postgresql', 'interval')).toBe("'-0.5 seconds'");
+    // Interval array
+    expect(formatSqlValue([{ days: 1, hours: 2 }, {}, null], 'postgresql', 'interval[]')).toBe(
+      `'{"1 days 2 hours",0,NULL}'`
+    );
+  });
+
+  it('formats PostgreSQL point and circle objects', () => {
+    expect(formatSqlValue({ x: 1.5, y: -2.25 }, 'postgresql', 'point')).toBe("'(1.5,-2.25)'");
+    expect(formatSqlValue({ x: 1, y: 2, radius: 3.5 }, 'postgresql', 'circle')).toBe(
+      "'<(1,2),3.5>'"
+    );
+    expect(formatSqlValue([{ x: 1.5, y: -2.25 }, null], 'postgresql', 'point[]')).toBe(
+      `'{"(1.5,-2.25)",NULL}'`
+    );
   });
 
   it('emits unquoted numeric strings only for exact numeric SQL types', () => {

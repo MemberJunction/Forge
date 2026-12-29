@@ -221,4 +221,66 @@ describe('ResultsGridComponent SQL INSERT export', () => {
 
     expect(clipboardWriteText).toHaveBeenCalledWith(expected);
   });
+
+  it('exports MySQL date/datetime/timestamp and PostgreSQL array/interval/jsonb values accurately', async () => {
+    const { component: mysqlGrid, savedCalls: mysqlCalls } = createComponent({
+      ipcAvailable: true,
+    });
+    mysqlGrid.tableName = 'events';
+    mysqlGrid.engine = 'mysql';
+    mysqlGrid.resultSet = {
+      columns: [
+        { name: 'id', type: 'int' },
+        { name: 'event_date', type: 'date' },
+        { name: 'created_at', type: 'datetime' },
+        { name: 'updated_at', type: 'timestamp' },
+      ],
+      rows: [
+        {
+          id: 1,
+          event_date: new Date(2026, 0, 15),
+          created_at: new Date(2026, 0, 15, 12, 30, 0),
+          updated_at: new Date(2026, 0, 15, 12, 30, 0, 125),
+        },
+      ],
+    };
+
+    await mysqlGrid.exportSqlInsert();
+
+    expect(mysqlCalls).toHaveLength(1);
+    expect(mysqlCalls[0].content).toBe(
+      "INSERT INTO `events` (`id`, `event_date`, `created_at`, `updated_at`) VALUES (1, '2026-01-15', '2026-01-15 12:30:00', '2026-01-15 12:30:00.125');"
+    );
+
+    const { component: pgGrid, savedCalls: pgCalls } = createComponent({ ipcAvailable: true });
+    pgGrid.tableName = 'records';
+    pgGrid.engine = 'postgresql';
+    pgGrid.resultSet = {
+      columns: [
+        { name: 'd', type: 'date' },
+        { name: 'ts', type: 'timestamp' },
+        { name: 'nums', type: 'int4[]' },
+        { name: 'tags', type: 'text[]' },
+        { name: 'dur', type: 'interval' },
+        { name: 'payload', type: 'jsonb' },
+      ],
+      rows: [
+        {
+          d: new Date(2026, 0, 15),
+          ts: new Date(2026, 0, 15, 9, 30, 0),
+          nums: [1, 2],
+          tags: ['a', 'b,c'],
+          dur: { days: 1, hours: 2 },
+          payload: 'abc',
+        },
+      ],
+    };
+
+    await pgGrid.exportSqlInsert();
+
+    expect(pgCalls).toHaveLength(1);
+    expect(pgCalls[0].content).toBe(
+      `INSERT INTO "records" ("d", "ts", "nums", "tags", "dur", "payload") VALUES ('2026-01-15', '2026-01-15 09:30:00', '{1,2}', '{a,"b,c"}', '1 days 2 hours', '"abc"');`
+    );
+  });
 });
