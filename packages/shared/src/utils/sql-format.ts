@@ -44,6 +44,84 @@ const NUMERIC_SQL_TYPES = new Set([
 
 const NUMERIC_LITERAL_RE = /^-?\d+(?:\.\d+)?$/;
 const PG_ARRAY_NEEDS_QUOTE_RE = /[\s{},"\\]/;
+const ISO_UTC_DATE_RE = /^(?:[+-]\d{6}|\d{4})-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/;
+
+const PG_TEMPORAL_SQL_TYPES = new Set([
+  'date',
+  'timestamp',
+  'timestamp without time zone',
+  'timestamp with time zone',
+  'timestamptz',
+]);
+
+const MYSQL_TEMPORAL_SQL_TYPES = new Set(['date', 'newdate', 'datetime', 'timestamp']);
+
+const MSSQL_TEMPORAL_SQL_TYPES = new Set([
+  'date',
+  'datetime',
+  'datetime2',
+  'smalldatetime',
+  'datetimeoffset',
+]);
+
+const DEFAULT_TEMPORAL_SQL_TYPES = new Set([
+  'date',
+  'newdate',
+  'datetime',
+  'datetime2',
+  'smalldatetime',
+  'datetimeoffset',
+  'timestamp',
+  'timestamp without time zone',
+  'timestamp with time zone',
+  'timestamptz',
+]);
+
+const PG_BINARY_SQL_TYPES = new Set(['bytea', 'oid:17']);
+
+const MYSQL_BINARY_SQL_TYPES = new Set([
+  'binary',
+  'varbinary',
+  'tinyblob',
+  'blob',
+  'mediumblob',
+  'longblob',
+  'tiny_blob',
+  'medium_blob',
+  'long_blob',
+  'bit',
+  // mysql2 reports VARBINARY as var_string (253) and BINARY as string (254)
+  // because the MySQL wire protocol distinguishes them via binary charset 63;
+  // text columns arrive as JS strings and never enter the object branch.
+  'var_string',
+  'string',
+]);
+
+const MSSQL_BINARY_SQL_TYPES = new Set([
+  'binary',
+  'varbinary',
+  'image',
+  'rowversion',
+  'timestamp',
+  'hierarchyid',
+  'geography',
+  'geometry',
+]);
+
+const DEFAULT_BINARY_SQL_TYPES = new Set([
+  'binary',
+  'varbinary',
+  'bytea',
+  'tinyblob',
+  'blob',
+  'mediumblob',
+  'longblob',
+  'tiny_blob',
+  'medium_blob',
+  'long_blob',
+  'image',
+  'rowversion',
+]);
 
 const PG_INTERVAL_UNITS = new Set([
   'years',
@@ -82,6 +160,71 @@ function isPgDateOnlyType(normalizedType?: string): boolean {
 
 function isPgLocalTimestampType(normalizedType?: string): boolean {
   return normalizedType === 'timestamp' || normalizedType === 'timestamp without time zone';
+}
+
+function isTemporalSqlType(engine?: DatabaseEngine | null, normalizedType?: string): boolean {
+  if (!normalizedType) return false;
+  switch (engine) {
+    case 'postgresql':
+      return PG_TEMPORAL_SQL_TYPES.has(normalizedType);
+    case 'mysql':
+      return MYSQL_TEMPORAL_SQL_TYPES.has(normalizedType);
+    case 'mssql':
+      return MSSQL_TEMPORAL_SQL_TYPES.has(normalizedType);
+    default:
+      return DEFAULT_TEMPORAL_SQL_TYPES.has(normalizedType);
+  }
+}
+
+function isBinarySqlType(engine?: DatabaseEngine | null, normalizedType?: string): boolean {
+  if (!normalizedType) return false;
+  switch (engine) {
+    case 'postgresql':
+      return PG_BINARY_SQL_TYPES.has(normalizedType);
+    case 'mysql':
+      return MYSQL_BINARY_SQL_TYPES.has(normalizedType);
+    case 'mssql':
+      return MSSQL_BINARY_SQL_TYPES.has(normalizedType);
+    default:
+      return DEFAULT_BINARY_SQL_TYPES.has(normalizedType);
+  }
+}
+
+function parseSerializedIsoDate(value: string): Date | null {
+  if (!ISO_UTC_DATE_RE.test(value)) {
+    return null;
+  }
+  const parsed = new Date(value);
+  return Number.isNaN(parsed.getTime()) ? null : parsed;
+}
+
+function decodeSerializedBuffer(value: object): Uint8Array | null {
+  if (!('type' in value) || !('data' in value)) {
+    return null;
+  }
+  if (Object.keys(value).length !== 2) {
+    return null;
+  }
+  const candidate: { type?: unknown; data?: unknown } = value;
+  if (candidate.type !== 'Buffer' || !Array.isArray(candidate.data)) {
+    return null;
+  }
+  const bytes = new Uint8Array(candidate.data.length);
+  for (let i = 0; i < candidate.data.length; i++) {
+    const byte: unknown = candidate.data[i];
+    if (typeof byte !== 'number' || !Number.isInteger(byte) || byte < 0 || byte > 255) {
+      return null;
+    }
+    bytes[i] = byte;
+  }
+  return bytes;
+}
+
+function formatNonFiniteNumber(value: number): string {
+  if (Number.isNaN(value)) {
+    return 'NaN';
+  }
+  return value > 0 ? 'Infinity' : '-Infinity';
 }
 
 function isPgJsonType(normalizedType?: string): boolean {
@@ -272,7 +415,7 @@ function formatPgArrayElement(element: unknown, elementType?: string): string {
     return formatPgArrayBody(element, elementType);
   }
   if (typeof element === 'number') {
-    return Number.isFinite(element) ? String(element) : 'NULL';
+    return Number.isFinite(element) ? String(element) : formatNonFiniteNumber(element);
   }
   if (typeof element === 'bigint') {
     return String(element);
@@ -290,9 +433,21 @@ function formatPgArrayElement(element: unknown, elementType?: string): string {
     return formatPgArrayScalar(`\\x${bytesToHex(element)}`);
   }
   if (typeof element === 'string') {
+    if (isTemporalSqlType('postgresql', elementType)) {
+      const parsedDate = parseSerializedIsoDate(element);
+      if (parsedDate) {
+        return formatPgArrayScalar(formatDateText(parsedDate, 'postgresql', elementType));
+      }
+    }
     return formatPgArrayScalar(element);
   }
   if (typeof element === 'object') {
+    if (isBinarySqlType('postgresql', elementType)) {
+      const decoded = decodeSerializedBuffer(element);
+      if (decoded) {
+        return formatPgArrayScalar(`\\x${bytesToHex(decoded)}`);
+      }
+    }
     if (isPgIntervalValue(element, elementType)) {
       return formatPgArrayScalar(formatPgInterval(element));
     }
@@ -420,7 +575,13 @@ export function formatSqlValue(
   }
 
   if (typeof value === 'number') {
-    return Number.isFinite(value) ? String(value) : 'NULL';
+    if (Number.isFinite(value)) {
+      return String(value);
+    }
+    if (engine === 'postgresql') {
+      return `'${formatNonFiniteNumber(value)}'`;
+    }
+    return 'NULL';
   }
 
   if (typeof value === 'bigint') {
@@ -443,6 +604,14 @@ export function formatSqlValue(
   }
 
   if (typeof value === 'string') {
+    // Historical result snapshots serialize Dates via JSON.stringify into ISO-Z
+    // strings; revive temporal column values so dialect date/timestamp rules match live rows.
+    if (isTemporalSqlType(engine, normalizedType)) {
+      const parsedDate = parseSerializedIsoDate(value);
+      if (parsedDate) {
+        return `'${formatDateText(parsedDate, engine, normalizedType)}'`;
+      }
+    }
     // Drivers like node-postgres return numeric/bigint columns as strings to
     // preserve arbitrary precision; emit them unquoted only when strictly numeric.
     if (isNumericSqlType(normalizedType) && NUMERIC_LITERAL_RE.test(value.trim())) {
@@ -457,6 +626,14 @@ export function formatSqlValue(
   }
 
   if (typeof value === 'object') {
+    // Historical result snapshots serialize Node Buffers via JSON.stringify into
+    // { type: 'Buffer', data: [...] }; decode them back for binary column types.
+    if (isBinarySqlType(engine, normalizedType)) {
+      const decoded = decodeSerializedBuffer(value);
+      if (decoded) {
+        return formatSqlBinaryLiteral(decoded, engine);
+      }
+    }
     if (engine === 'postgresql') {
       if (isPgIntervalValue(value, normalizedType)) {
         return formatSqlStringLiteral(formatPgInterval(value), 'postgresql');

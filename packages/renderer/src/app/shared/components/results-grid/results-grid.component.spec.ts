@@ -283,4 +283,101 @@ describe('ResultsGridComponent SQL INSERT export', () => {
       `INSERT INTO "records" ("d", "ts", "nums", "tags", "dur", "payload") VALUES ('2026-01-15', '2026-01-15 09:30:00', '{1,2}', '{a,"b,c"}', '1 days 2 hours', '"abc"');`
     );
   });
+
+  it('exports JSON-deserialized historical snapshots and PG NaN/Infinity values accurately', async () => {
+    const previousTz = process.env.TZ;
+    process.env.TZ = 'Asia/Tokyo';
+    try {
+      const mysqlLive: ResultSet = {
+        columns: [
+          { name: 'd', type: 'date' },
+          { name: 'dt', type: 'datetime' },
+          { name: 'raw', type: 'blob' },
+        ],
+        rows: [
+          {
+            d: new Date(2026, 0, 15),
+            dt: new Date(2026, 0, 15, 12, 30, 0),
+            raw: Buffer.from([0xde, 0xad, 0xbe, 0xef]),
+          },
+        ],
+      };
+      const mysqlSnapshot = JSON.parse(JSON.stringify(mysqlLive)) as ResultSet;
+
+      const { component: mysqlGrid, savedCalls: mysqlCalls } = createComponent({
+        ipcAvailable: true,
+      });
+      mysqlGrid.tableName = 'history_events';
+      mysqlGrid.engine = 'mysql';
+      mysqlGrid.resultSet = mysqlSnapshot;
+
+      await mysqlGrid.exportSqlInsert();
+
+      expect(mysqlCalls).toHaveLength(1);
+      expect(mysqlCalls[0].content).toBe(
+        "INSERT INTO `history_events` (`d`, `dt`, `raw`) VALUES ('2026-01-15', '2026-01-15 12:30:00', X'DEADBEEF');"
+      );
+
+      const pgLive: ResultSet = {
+        columns: [
+          { name: 'd', type: 'date' },
+          { name: 'raw', type: 'bytea' },
+        ],
+        rows: [
+          {
+            d: new Date(2026, 0, 15),
+            raw: Buffer.from([0xca, 0xfe]),
+          },
+        ],
+      };
+      const pgSnapshot = JSON.parse(JSON.stringify(pgLive)) as ResultSet;
+
+      const { component: pgSnapGrid, savedCalls: pgSnapCalls } = createComponent({
+        ipcAvailable: true,
+      });
+      pgSnapGrid.tableName = 'history_pg';
+      pgSnapGrid.engine = 'postgresql';
+      pgSnapGrid.resultSet = pgSnapshot;
+
+      await pgSnapGrid.exportSqlInsert();
+
+      expect(pgSnapCalls).toHaveLength(1);
+      expect(pgSnapCalls[0].content).toBe(
+        `INSERT INTO "history_pg" ("d", "raw") VALUES ('2026-01-15', '\\xCAFE');`
+      );
+
+      const { component: pgInfGrid, savedCalls: pgInfCalls } = createComponent({
+        ipcAvailable: true,
+      });
+      pgInfGrid.tableName = 'metrics';
+      pgInfGrid.engine = 'postgresql';
+      pgInfGrid.resultSet = {
+        columns: [
+          { name: 'score', type: 'float8' },
+          { name: 'until', type: 'timestamp' },
+          { name: 'series', type: 'float8[]' },
+        ],
+        rows: [
+          {
+            score: Number.NaN,
+            until: Number.POSITIVE_INFINITY,
+            series: [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY],
+          },
+        ],
+      };
+
+      await pgInfGrid.exportSqlInsert();
+
+      expect(pgInfCalls).toHaveLength(1);
+      expect(pgInfCalls[0].content).toBe(
+        `INSERT INTO "metrics" ("score", "until", "series") VALUES ('NaN', 'Infinity', '{NaN,Infinity,-Infinity}');`
+      );
+    } finally {
+      if (previousTz === undefined) {
+        delete process.env.TZ;
+      } else {
+        process.env.TZ = previousTz;
+      }
+    }
+  });
 });

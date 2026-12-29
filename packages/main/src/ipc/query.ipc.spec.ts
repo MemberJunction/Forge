@@ -158,4 +158,107 @@ describe('exportToSql', () => {
       }
     }
   });
+
+  it('exports PostgreSQL NaN and ±Infinity values parsed by node-postgres', () => {
+    type PgTypeId = Parameters<typeof pgTypes.getTypeParser>[0];
+    const parseFloat4 = pgTypes.getTypeParser(pgTypes.builtins.FLOAT4, 'text');
+    const parseFloat8 = pgTypes.getTypeParser(pgTypes.builtins.FLOAT8, 'text');
+    const parseDate = pgTypes.getTypeParser(pgTypes.builtins.DATE, 'text');
+    const parseTimestamp = pgTypes.getTypeParser(pgTypes.builtins.TIMESTAMP, 'text');
+    const parseFloat8Array = pgTypes.getTypeParser(1022 as PgTypeId, 'text');
+    const parseDateArray = pgTypes.getTypeParser(1182 as PgTypeId, 'text');
+
+    const resultSet: ResultSet = {
+      columns: [
+        { name: 'f4', type: 'float4' },
+        { name: 'f8_pos', type: 'float8' },
+        { name: 'f8_neg', type: 'float8' },
+        { name: 'd_inf', type: 'date' },
+        { name: 'ts_neg_inf', type: 'timestamp' },
+        { name: 'floats', type: 'float8[]' },
+        { name: 'dates', type: 'date[]' },
+      ],
+      rows: [
+        {
+          f4: parseFloat4('NaN'),
+          f8_pos: parseFloat8('Infinity'),
+          f8_neg: parseFloat8('-Infinity'),
+          d_inf: parseDate('infinity'),
+          ts_neg_inf: parseTimestamp('-infinity'),
+          floats: parseFloat8Array('{NaN,Infinity,-Infinity,NULL}'),
+          dates: parseDateArray('{infinity,-infinity}'),
+        },
+      ],
+    };
+
+    const sql = exportToSql(resultSet, {
+      format: 'sql',
+      tableName: 'pg_special_values',
+      engine: 'postgresql',
+    });
+
+    expect(sql).toBe(
+      `INSERT INTO "pg_special_values" ("f4", "f8_pos", "f8_neg", "d_inf", "ts_neg_inf", "floats", "dates") VALUES ('NaN', 'Infinity', '-Infinity', 'Infinity', '-Infinity', '{NaN,Infinity,-Infinity,NULL}', '{Infinity,-Infinity}');`
+    );
+  });
+
+  it('exports historical JSON-serialized snapshots identically to live results under a non-UTC TZ', () => {
+    const previousTz = process.env.TZ;
+    process.env.TZ = 'Asia/Tokyo';
+    try {
+      const parseDate = pgTypes.getTypeParser(pgTypes.builtins.DATE, 'text');
+      const parseTimestamp = pgTypes.getTypeParser(pgTypes.builtins.TIMESTAMP, 'text');
+      const parseBytea = pgTypes.getTypeParser(pgTypes.builtins.BYTEA, 'text');
+
+      const pgLive: ResultSet = {
+        columns: [
+          { name: 'd', type: 'date' },
+          { name: 'ts', type: 'timestamp' },
+          { name: 'raw', type: 'bytea' },
+        ],
+        rows: [
+          {
+            d: parseDate('2026-01-15'),
+            ts: parseTimestamp('2026-01-15 09:30:00'),
+            raw: parseBytea('\\xdeadbeef'),
+          },
+        ],
+      };
+      const pgSnapshot = JSON.parse(JSON.stringify(pgLive)) as ResultSet;
+
+      expect(
+        exportToSql(pgSnapshot, { format: 'sql', tableName: 'hist_pg', engine: 'postgresql' })
+      ).toBe(
+        `INSERT INTO "hist_pg" ("d", "ts", "raw") VALUES ('2026-01-15', '2026-01-15 09:30:00', '\\xDEADBEEF');`
+      );
+
+      const mysqlLive: ResultSet = {
+        columns: [
+          { name: 'd', type: 'date' },
+          { name: 'dt', type: 'datetime' },
+          { name: 'raw', type: 'blob' },
+        ],
+        rows: [
+          {
+            d: new Date(2026, 0, 15),
+            dt: new Date(2026, 0, 15, 12, 30, 0),
+            raw: Buffer.from([0xde, 0xad, 0xbe, 0xef]),
+          },
+        ],
+      };
+      const mysqlSnapshot = JSON.parse(JSON.stringify(mysqlLive)) as ResultSet;
+
+      expect(
+        exportToSql(mysqlSnapshot, { format: 'sql', tableName: 'hist_mysql', engine: 'mysql' })
+      ).toBe(
+        "INSERT INTO `hist_mysql` (`d`, `dt`, `raw`) VALUES ('2026-01-15', '2026-01-15 12:30:00', X'DEADBEEF');"
+      );
+    } finally {
+      if (previousTz === undefined) {
+        delete process.env.TZ;
+      } else {
+        process.env.TZ = previousTz;
+      }
+    }
+  });
 });

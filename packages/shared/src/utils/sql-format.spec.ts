@@ -87,14 +87,73 @@ describe('formatSqlBinaryLiteral', () => {
 });
 
 describe('formatSqlValue', () => {
-  it('handles NULL, numbers, bigints, and non-finite numbers', () => {
+  it('handles NULL, numbers, and bigints', () => {
     expect(formatSqlValue(null, 'postgresql')).toBe('NULL');
     expect(formatSqlValue(undefined, 'mssql')).toBe('NULL');
     expect(formatSqlValue(42, 'postgresql')).toBe('42');
     expect(formatSqlValue(-3.14, 'mysql')).toBe('-3.14');
     expect(formatSqlValue(BigInt('9007199254740993'), 'postgresql')).toBe('9007199254740993');
-    expect(formatSqlValue(Number.NaN, 'postgresql')).toBe('NULL');
-    expect(formatSqlValue(Number.POSITIVE_INFINITY, 'mssql')).toBe('NULL');
+  });
+
+  it('formats PostgreSQL NaN and ±Infinity as quoted literals (and unquoted in arrays) while emitting NULL for other engines', () => {
+    // PostgreSQL scalar float/temporal columns
+    expect(formatSqlValue(Number.NaN, 'postgresql', 'float4')).toBe("'NaN'");
+    expect(formatSqlValue(Number.NaN, 'postgresql', 'float8')).toBe("'NaN'");
+    expect(formatSqlValue(Number.POSITIVE_INFINITY, 'postgresql', 'float8')).toBe("'Infinity'");
+    expect(formatSqlValue(Number.NEGATIVE_INFINITY, 'postgresql', 'float8')).toBe("'-Infinity'");
+    expect(formatSqlValue(Number.POSITIVE_INFINITY, 'postgresql', 'date')).toBe("'Infinity'");
+    expect(formatSqlValue(Number.NEGATIVE_INFINITY, 'postgresql', 'date')).toBe("'-Infinity'");
+    expect(formatSqlValue(Number.POSITIVE_INFINITY, 'postgresql', 'timestamp')).toBe("'Infinity'");
+    expect(formatSqlValue(Number.NEGATIVE_INFINITY, 'postgresql', 'timestamptz')).toBe(
+      "'-Infinity'"
+    );
+    expect(formatSqlValue(Number.NaN, 'postgresql')).toBe("'NaN'");
+    expect(formatSqlValue(Number.POSITIVE_INFINITY, 'postgresql')).toBe("'Infinity'");
+    expect(formatSqlValue(Number.NEGATIVE_INFINITY, 'postgresql')).toBe("'-Infinity'");
+
+    // PostgreSQL arrays emit unquoted NaN / Infinity / -Infinity inside {...}
+    expect(
+      formatSqlValue(
+        [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, null, 1.5],
+        'postgresql',
+        'float8[]'
+      )
+    ).toBe("'{NaN,Infinity,-Infinity,NULL,1.5}'");
+    expect(formatSqlValue([Number.NaN, Number.NEGATIVE_INFINITY], 'postgresql', 'float4[]')).toBe(
+      "'{NaN,-Infinity}'"
+    );
+    expect(
+      formatSqlValue(
+        [Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, new Date(2026, 0, 15)],
+        'postgresql',
+        'date[]'
+      )
+    ).toBe("'{Infinity,-Infinity,2026-01-15}'");
+    expect(
+      formatSqlValue(
+        [Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY],
+        'postgresql',
+        'timestamp[]'
+      )
+    ).toBe("'{Infinity,-Infinity}'");
+
+    // JSON/JSONB cannot encode non-finite numbers
+    expect(formatSqlValue(Number.NaN, 'postgresql', 'jsonb')).toBe('NULL');
+    expect(formatSqlValue(Number.POSITIVE_INFINITY, 'postgresql', 'json')).toBe('NULL');
+    expect(formatSqlValue([Number.NaN, Number.POSITIVE_INFINITY], 'postgresql', 'jsonb[]')).toBe(
+      "'{NULL,NULL}'"
+    );
+
+    // MSSQL, MySQL, and ANSI default cannot store NaN/Infinity
+    expect(formatSqlValue(Number.NaN, 'mssql', 'float')).toBe('NULL');
+    expect(formatSqlValue(Number.POSITIVE_INFINITY, 'mssql', 'float')).toBe('NULL');
+    expect(formatSqlValue(Number.NEGATIVE_INFINITY, 'mssql', 'float')).toBe('NULL');
+    expect(formatSqlValue(Number.NaN, 'mysql', 'double')).toBe('NULL');
+    expect(formatSqlValue(Number.POSITIVE_INFINITY, 'mysql', 'double')).toBe('NULL');
+    expect(formatSqlValue(Number.NEGATIVE_INFINITY, 'mysql', 'double')).toBe('NULL');
+    expect(formatSqlValue(Number.NaN)).toBe('NULL');
+    expect(formatSqlValue(Number.POSITIVE_INFINITY, null)).toBe('NULL');
+    expect(formatSqlValue(Number.NEGATIVE_INFINITY, undefined)).toBe('NULL');
   });
 
   it('handles Date instances including invalid dates', () => {
@@ -303,6 +362,158 @@ describe('formatSqlValue', () => {
     expect(formatSqlValue(buf, 'mssql')).toBe('0x01AB');
     expect(formatSqlValue(buf, 'postgresql')).toBe("'\\x01AB'");
     expect(formatSqlValue(buf, 'mysql')).toBe("X'01AB'");
+  });
+
+  it('produces identical SQL across JSON snapshot round-trips under a non-UTC TZ', () => {
+    const previousTz = process.env.TZ;
+    process.env.TZ = 'Asia/Tokyo';
+    try {
+      const pgLive = {
+        columns: [
+          { name: 'd', type: 'date' },
+          { name: 'ts', type: 'timestamp' },
+          { name: 'ts_prec', type: 'timestamp(6) without time zone' },
+          { name: 'tstz', type: 'timestamptz' },
+          { name: 'raw', type: 'bytea' },
+          { name: 'dates', type: 'date[]' },
+          { name: 'times', type: 'timestamp[]' },
+          { name: 'blobs', type: 'bytea[]' },
+          { name: 'dur', type: 'interval' },
+          { name: 'zero_dur', type: 'interval' },
+          { name: 'doc', type: 'jsonb' },
+          { name: 'iso_text', type: 'varchar' },
+        ],
+        rows: [
+          {
+            d: new Date(2026, 0, 15),
+            ts: new Date(2026, 0, 15, 9, 30, 0),
+            ts_prec: new Date(2026, 0, 15, 9, 30, 0, 250),
+            tstz: new Date('2026-01-15T00:30:00.000Z'),
+            raw: Buffer.from([0xde, 0xad, 0xbe, 0xef]),
+            dates: [new Date(2026, 0, 15), null],
+            times: [new Date(2026, 0, 15, 9, 30, 0), null],
+            blobs: [Buffer.from([0xde, 0xad, 0xbe, 0xef]), null],
+            dur: { days: 1, hours: 2 },
+            zero_dur: {},
+            doc: { type: 'Buffer', data: [1, 2] },
+            iso_text: '2026-01-14T15:00:00.000Z',
+          },
+        ],
+      };
+      const pgSnapshot = JSON.parse(JSON.stringify(pgLive)) as typeof pgLive;
+
+      const pgLiveSql = buildSqlInsertStatements('pg_snap', pgLive, 'postgresql');
+      const pgSnapSql = buildSqlInsertStatements('pg_snap', pgSnapshot, 'postgresql');
+      expect(pgSnapSql).toBe(pgLiveSql);
+      expect(pgSnapSql).toBe(
+        `INSERT INTO "pg_snap" ("d", "ts", "ts_prec", "tstz", "raw", "dates", "times", "blobs", "dur", "zero_dur", "doc", "iso_text") VALUES ('2026-01-15', '2026-01-15 09:30:00', '2026-01-15 09:30:00.250', '2026-01-15T00:30:00.000Z', '\\xDEADBEEF', '{2026-01-15,NULL}', '{"2026-01-15 09:30:00",NULL}', '{"\\\\xDEADBEEF",NULL}', '1 days 2 hours', '0', '{"type":"Buffer","data":[1,2]}', '2026-01-14T15:00:00.000Z');`
+      );
+
+      const mysqlLive = {
+        columns: [
+          { name: 'd', type: 'date' },
+          { name: 'nd', type: 'newdate' },
+          { name: 'dt', type: 'datetime' },
+          { name: 'dt3', type: 'datetime(3)' },
+          { name: 'ts', type: 'timestamp' },
+          { name: 'b', type: 'blob' },
+          { name: 'tb', type: 'tiny_blob' },
+          { name: 'vb', type: 'var_string' },
+          { name: 'bin', type: 'string' },
+          { name: 'flags', type: 'bit' },
+          { name: 'doc', type: 'json' },
+          { name: 'iso_text', type: 'varchar' },
+        ],
+        rows: [
+          {
+            d: new Date(2026, 0, 15),
+            nd: new Date(2026, 0, 15),
+            dt: new Date(2026, 0, 15, 12, 30, 45),
+            dt3: new Date(2026, 0, 15, 12, 30, 45, 75),
+            ts: new Date(2026, 0, 15, 8, 5, 9),
+            b: Buffer.from([0xde, 0xad, 0xbe, 0xef]),
+            tb: Buffer.from([0x01, 0x02]),
+            vb: Buffer.from([0xca, 0xfe]),
+            bin: Buffer.from([0x00, 0xff]),
+            flags: Buffer.from([0x05]),
+            doc: { type: 'Buffer', data: [1, 2] },
+            iso_text: '2026-01-14T15:00:00.000Z',
+          },
+        ],
+      };
+      const mysqlSnapshot = JSON.parse(JSON.stringify(mysqlLive)) as typeof mysqlLive;
+
+      const mysqlLiveSql = buildSqlInsertStatements('mysql_snap', mysqlLive, 'mysql');
+      const mysqlSnapSql = buildSqlInsertStatements('mysql_snap', mysqlSnapshot, 'mysql');
+      expect(mysqlSnapSql).toBe(mysqlLiveSql);
+      expect(mysqlSnapSql).toBe(
+        "INSERT INTO `mysql_snap` (`d`, `nd`, `dt`, `dt3`, `ts`, `b`, `tb`, `vb`, `bin`, `flags`, `doc`, `iso_text`) VALUES ('2026-01-15', '2026-01-15', '2026-01-15 12:30:45', '2026-01-15 12:30:45.075', '2026-01-15 08:05:09', X'DEADBEEF', X'0102', X'CAFE', X'00FF', X'05', '{\"type\":\"Buffer\",\"data\":[1,2]}', '2026-01-14T15:00:00.000Z');"
+      );
+
+      const mssqlLive = {
+        columns: [
+          { name: 'created_at', type: 'datetime2' },
+          { name: 'payload', type: 'varbinary(max)' },
+          { name: 'rowver', type: 'timestamp' },
+          { name: 'iso_text', type: 'nvarchar' },
+        ],
+        rows: [
+          {
+            created_at: new Date('2026-01-15T12:30:00.000Z'),
+            payload: Buffer.from([0xde, 0xad, 0xbe, 0xef]),
+            rowver: Buffer.from([0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x07, 0xd1]),
+            iso_text: '2026-01-15T12:30:00.000Z',
+          },
+        ],
+      };
+      const mssqlSnapshot = JSON.parse(JSON.stringify(mssqlLive)) as typeof mssqlLive;
+
+      const mssqlLiveSql = buildSqlInsertStatements('mssql_snap', mssqlLive, 'mssql');
+      const mssqlSnapSql = buildSqlInsertStatements('mssql_snap', mssqlSnapshot, 'mssql');
+      expect(mssqlSnapSql).toBe(mssqlLiveSql);
+      expect(mssqlSnapSql).toBe(
+        `INSERT INTO [mssql_snap] ([created_at], [payload], [rowver], [iso_text]) VALUES ('2026-01-15T12:30:00.000Z', 0xDEADBEEF, 0x00000000000007D1, N'2026-01-15T12:30:00.000Z');`
+      );
+    } finally {
+      if (previousTz === undefined) {
+        delete process.env.TZ;
+      } else {
+        process.env.TZ = previousTz;
+      }
+    }
+  });
+
+  it('validates serialized Buffer shapes and ISO date edge cases safely', () => {
+    // Empty serialized buffers match empty live buffers
+    expect(formatSqlValue({ type: 'Buffer', data: [] }, 'mysql', 'blob')).toBe("X''");
+    expect(formatSqlValue({ type: 'Buffer', data: [] }, 'postgresql', 'bytea')).toBe("'\\x'");
+    expect(formatSqlValue({ type: 'Buffer', data: [] }, 'mssql', 'varbinary')).toBe('0x');
+
+    // Malformed buffer shapes or non-binary columns stay JSON text
+    expect(formatSqlValue({ type: 'Buffer', data: [256] }, 'mysql', 'blob')).toBe(
+      `'{"type":"Buffer","data":[256]}'`
+    );
+    expect(formatSqlValue({ type: 'Buffer', data: [-1] }, 'postgresql', 'bytea')).toBe(
+      `'{"type":"Buffer","data":[-1]}'`
+    );
+    expect(formatSqlValue({ type: 'Buffer', data: [1, 2], extra: true }, 'mysql', 'blob')).toBe(
+      `'{"type":"Buffer","data":[1,2],"extra":true}'`
+    );
+    expect(formatSqlValue({ type: 'Buffer', data: [1, 2] }, 'postgresql', 'text')).toBe(
+      `'{"type":"Buffer","data":[1,2]}'`
+    );
+
+    // Non-ISO temporal strings, invalid calendar strings, and microsecond ISO strings stay verbatim
+    expect(formatSqlValue('2026-01-15', 'mysql', 'date')).toBe("'2026-01-15'");
+    expect(formatSqlValue('2026-01-15 12:30:45', 'mysql', 'datetime')).toBe(
+      "'2026-01-15 12:30:45'"
+    );
+    expect(formatSqlValue('2026-99-99T00:00:00.000Z', 'postgresql', 'date')).toBe(
+      "'2026-99-99T00:00:00.000Z'"
+    );
+    expect(formatSqlValue('2026-01-15T12:30:00.123456Z', 'postgresql', 'timestamptz')).toBe(
+      "'2026-01-15T12:30:00.123456Z'"
+    );
   });
 });
 
