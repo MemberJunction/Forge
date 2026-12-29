@@ -46,13 +46,14 @@ import { ResultHistoryPanelComponent } from '../../shared/components/result-hist
 import { AIAnalysisPanelComponent } from '../../shared/components/ai-analysis-panel/ai-analysis-panel.component';
 import { ExecutionPlanComponent } from '../../shared/components/execution-plan/execution-plan.component';
 import { ConnectionContextChipComponent } from '../../shared/components/connection-context-chip/connection-context-chip.component';
-import type {
-  QueryResult,
-  ResultSet,
-  QueryHistoryEntry,
-  ExportFormat,
-  QueryResultSnapshot,
-  ObjectMetadata,
+import {
+  buildSqlInsertStatements,
+  type QueryResult,
+  type ResultSet,
+  type QueryHistoryEntry,
+  type ExportFormat,
+  type QueryResultSnapshot,
+  type ObjectMetadata,
 } from '@mj-forge/shared';
 import { format as formatSQL } from 'sql-formatter';
 
@@ -482,6 +483,7 @@ declare const monaco: {
                       [resultSet]="activeResultSet()"
                       [connectionId]="tabConnectionId()"
                       [database]="selectedDatabase"
+                      [engine]="tabProfile()?.engine ?? null"
                       [class.historical]="viewingHistoricalResult()"
                       (cellSelected)="onCellSelected($event)"
                       (exportRequested)="exportResults($event)"
@@ -1974,6 +1976,7 @@ export class QueryComponent implements OnInit, OnDestroy {
           includeHeaders: true,
           prettyPrint: true,
           tableName: 'QueryResults',
+          engine: this.tabProfile()?.engine,
         })
       );
 
@@ -2001,22 +2004,7 @@ export class QueryComponent implements OnInit, OnDestroy {
     if (!resultSet?.rows?.length || !resultSet?.columns?.length) return;
 
     const tableName = this.getTableNameFromSql() || 'TableName';
-    const columns = resultSet.columns.map(c => `[${c.name}]`).join(', ');
-
-    const inserts = resultSet.rows
-      .map(row => {
-        const values = resultSet.columns
-          .map(col => {
-            const val = row[col.name];
-            if (val === null || val === undefined) return 'NULL';
-            if (typeof val === 'number') return String(val);
-            if (typeof val === 'boolean') return val ? '1' : '0';
-            return `'${String(val).replace(/'/g, "''")}'`;
-          })
-          .join(', ');
-        return `INSERT INTO [${tableName}] (${columns}) VALUES (${values});`;
-      })
-      .join('\n');
+    const inserts = buildSqlInsertStatements(tableName, resultSet, this.tabProfile()?.engine);
 
     this.downloadFile(inserts, 'inserts.sql', 'text/plain');
     this.notification.success(`Exported ${resultSet.rows.length} INSERT statements`);
@@ -2063,7 +2051,7 @@ export class QueryComponent implements OnInit, OnDestroy {
   private getTableNameFromSql(): string | null {
     const sql = this.getLastExecutedSql();
     if (!sql) return null;
-    const match = sql.match(/FROM\s+(?:\[?(\w+)\]?\.)?\[?(\w+)\]?/i);
+    const match = sql.match(/FROM\s+(?:[["`]?(\w+)[\]"`]?\.)?[["`]?(\w+)[\]"`]?/i);
     return match ? match[2] : null;
   }
 

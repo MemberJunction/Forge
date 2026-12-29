@@ -71,11 +71,15 @@ describe('QueryExecutor', () => {
     });
 
     it('returns true for CREATE FUNCTION', () => {
-      expect(requiresFirstInBatch('CREATE FUNCTION dbo.MyFunc() RETURNS INT AS BEGIN RETURN 1 END')).toBe(true);
+      expect(
+        requiresFirstInBatch('CREATE FUNCTION dbo.MyFunc() RETURNS INT AS BEGIN RETURN 1 END')
+      ).toBe(true);
     });
 
     it('returns true for CREATE TRIGGER', () => {
-      expect(requiresFirstInBatch('CREATE TRIGGER MyTrig ON dbo.T AFTER INSERT AS BEGIN END')).toBe(true);
+      expect(requiresFirstInBatch('CREATE TRIGGER MyTrig ON dbo.T AFTER INSERT AS BEGIN END')).toBe(
+        true
+      );
     });
 
     it('returns false for SELECT', () => {
@@ -110,7 +114,9 @@ describe('QueryExecutor', () => {
     });
 
     it('returns null for complex queries', () => {
-      const result = parseSimpleSelect('SELECT * FROM dbo.Users u JOIN dbo.Orders o ON u.id = o.userId');
+      const result = parseSimpleSelect(
+        'SELECT * FROM dbo.Users u JOIN dbo.Orders o ON u.id = o.userId'
+      );
       expect(result).toBeNull();
     });
 
@@ -131,6 +137,26 @@ describe('QueryExecutor', () => {
       expect(pgTypeIdToName(1114)).toBe('timestamp');
       expect(pgTypeIdToName(2950)).toBe('uuid');
       expect(pgTypeIdToName(3802)).toBe('jsonb');
+      expect(pgTypeIdToName(718)).toBe('circle');
+    });
+
+    it('maps common PG array type OIDs', () => {
+      expect(pgTypeIdToName(199)).toBe('json[]');
+      expect(pgTypeIdToName(1000)).toBe('boolean[]');
+      expect(pgTypeIdToName(1001)).toBe('bytea[]');
+      expect(pgTypeIdToName(1005)).toBe('int2[]');
+      expect(pgTypeIdToName(1007)).toBe('int4[]');
+      expect(pgTypeIdToName(1009)).toBe('text[]');
+      expect(pgTypeIdToName(1015)).toBe('varchar[]');
+      expect(pgTypeIdToName(1016)).toBe('int8[]');
+      expect(pgTypeIdToName(1017)).toBe('point[]');
+      expect(pgTypeIdToName(1115)).toBe('timestamp[]');
+      expect(pgTypeIdToName(1182)).toBe('date[]');
+      expect(pgTypeIdToName(1185)).toBe('timestamptz[]');
+      expect(pgTypeIdToName(1187)).toBe('interval[]');
+      expect(pgTypeIdToName(1231)).toBe('numeric[]');
+      expect(pgTypeIdToName(2951)).toBe('uuid[]');
+      expect(pgTypeIdToName(3807)).toBe('jsonb[]');
     });
 
     it('returns oid:N for unknown types', () => {

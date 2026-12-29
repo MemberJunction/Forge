@@ -7,12 +7,18 @@
  * see @memberjunction/sql-dialect for the upstream design.
  */
 
-import type {
-  DatabaseEngine,
-  CreateDatabaseOptions,
-  RenameDatabaseOptions,
-  DeleteDatabaseOptions,
-  EngineVariant,
+import {
+  buildSqlInsertStatement,
+  buildSqlInsertStatements,
+  formatSqlStringLiteral,
+  formatSqlValue,
+  type ColumnMetadata,
+  type DatabaseEngine,
+  type CreateDatabaseOptions,
+  type RenameDatabaseOptions,
+  type DeleteDatabaseOptions,
+  type EngineVariant,
+  type ResultSet,
 } from '@mj-forge/shared';
 
 // Re-export engine type for convenience
@@ -51,6 +57,30 @@ export abstract class SQLDialect {
   /** Escape a string literal value (caller wraps in quotes) */
   escapeString(value: string): string {
     return value.replace(/'/g, "''");
+  }
+
+  /** Format a string literal with dialect-appropriate quotes and escaping */
+  formatStringLiteral(value: string): string {
+    return formatSqlStringLiteral(value, this.engine);
+  }
+
+  /** Format a JS value as a dialect-appropriate SQL literal */
+  formatSqlValue(value: unknown, dataType?: string): string {
+    return formatSqlValue(value, this.engine, dataType);
+  }
+
+  /** Build a single INSERT INTO ... VALUES (...); statement in this dialect */
+  buildInsertStatement(
+    tableName: string,
+    columns: ReadonlyArray<Pick<ColumnMetadata, 'name' | 'type'>>,
+    row: Record<string, unknown>
+  ): string {
+    return buildSqlInsertStatement(tableName, columns, row, this.engine);
+  }
+
+  /** Build newline-separated INSERT statements for a result set in this dialect */
+  buildInsertStatements(tableName: string, resultSet: Pick<ResultSet, 'columns' | 'rows'>): string {
+    return buildSqlInsertStatements(tableName, resultSet, this.engine);
   }
 
   // ── SQL generation helpers ──────────────────────────────────

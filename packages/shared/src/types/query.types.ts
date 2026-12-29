@@ -2,6 +2,8 @@
  * Query-related type definitions
  */
 
+import type { DatabaseEngine } from './connection.types';
+
 export interface QueryRequest {
   connectionId: string;
   database?: string;
@@ -130,6 +132,7 @@ export interface ExportOptions {
   delimiter?: string; // for CSV
   prettyPrint?: boolean; // for JSON
   tableName?: string; // for SQL INSERT statements
+  engine?: DatabaseEngine; // database engine for dialect-appropriate SQL export
 }
 
 /**

@@ -32,7 +32,13 @@ import {
   ModuleRegistry,
   AllCommunityModule,
 } from 'ag-grid-community';
-import type { ResultSet, ColumnMetadata } from '@mj-forge/shared';
+import {
+  buildSqlInsertStatement,
+  buildSqlInsertStatements,
+  type ColumnMetadata,
+  type DatabaseEngine,
+  type ResultSet,
+} from '@mj-forge/shared';
 import { NotificationService } from '../../../core/services/notification.service';
 import { IpcService } from '../../../core/services/ipc.service';
 import { SettingsService } from '../../../core/services/settings.service';
@@ -1174,6 +1180,7 @@ export class ResultsGridComponent implements OnChanges, OnDestroy {
   @Input() tableName: string = 'result';
   @Input() connectionId: string | null = null;
   @Input() database: string | null = null;
+  @Input() engine: DatabaseEngine | null = null;
   @Output() cellSelected = new EventEmitter<{
     row: number;
     column: string;
@@ -1687,18 +1694,7 @@ export class ResultsGridComponent implements OnChanges, OnDestroy {
   async exportSqlInsert(): Promise<void> {
     if (!this.resultSet) return;
 
-    const columns = this.resultSet.columns.map(c => `[${c.name}]`).join(', ');
-    const inserts: string[] = [];
-
-    for (const row of this.resultSet.rows) {
-      const values = this.resultSet.columns.map(col => {
-        const value = row[col.name];
-        return this.formatSqlValue(value, col);
-      });
-      inserts.push(`INSERT INTO [${this.tableName}] (${columns}) VALUES (${values.join(', ')});`);
-    }
-
-    const sql = inserts.join('\n');
+    const sql = buildSqlInsertStatements(this.tableName, this.resultSet, this.engine);
 
     if (this.ipc.isAvailable) {
       const defaultPath = `insert-${this.tableName}-${new Date().toISOString().slice(0, 10)}.sql`;
@@ -1725,34 +1721,6 @@ export class ResultsGridComponent implements OnChanges, OnDestroy {
       // Fallback: copy to clipboard
       await this.writeToClipboard(() => sql, 'SQL INSERT statements copied to clipboard');
     }
-  }
-
-  private formatSqlValue(value: unknown, _column: ColumnMetadata): string {
-    if (value === null || value === undefined) {
-      return 'NULL';
-    }
-
-    if (typeof value === 'number') {
-      return String(value);
-    }
-
-    if (typeof value === 'boolean') {
-      return value ? '1' : '0';
-    }
-
-    if (value instanceof Date) {
-      return `'${value.toISOString()}'`;
-    }
-
-    if (typeof value === 'string') {
-      return `N'${value.replace(/'/g, "''")}'`;
-    }
-
-    if (typeof value === 'object') {
-      return `N'${JSON.stringify(value).replace(/'/g, "''")}'`;
-    }
-
-    return `N'${String(value).replace(/'/g, "''")}'`;
   }
 
   onFilterChange(text: string): void {
@@ -1819,7 +1787,7 @@ export class ResultsGridComponent implements OnChanges, OnDestroy {
     });
   }
 
-  onCellContextMenu(event: CellContextMenuEvent): void {
+  onCellContextMenu(event: Pick<CellContextMenuEvent, 'event' | 'data' | 'colDef'>): void {
     event.event?.preventDefault();
 
     const mouseEvent = event.event as MouseEvent;
@@ -1855,14 +1823,10 @@ export class ResultsGridComponent implements OnChanges, OnDestroy {
     const resultSet = this.resultSet;
     this.closeContextMenu();
     if (!cell || !resultSet) return;
-    await this.writeToClipboard(() => {
-      const columns = resultSet.columns.map(c => `[${c.name}]`).join(', ');
-      const values = resultSet.columns.map(col => {
-        const value = cell.row[col.name];
-        return this.formatSqlValue(value, col);
-      });
-      return `INSERT INTO [${this.tableName}] (${columns}) VALUES (${values.join(', ')});`;
-    }, 'Row copied as INSERT statement');
+    await this.writeToClipboard(
+      () => buildSqlInsertStatement(this.tableName, resultSet.columns, cell.row, this.engine),
+      'Row copied as INSERT statement'
+    );
   }
 
   filterByValue(): void {
