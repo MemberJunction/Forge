@@ -69,7 +69,9 @@ npm run test:harness:down     # tear down when done
 
 `test:full` accepts flags via `npm run test:full -- <flag>`:
 
-- `--no-harness` skip the integration tier (unit-only run)
+- `--no-harness` skip the integration tier
+- `--no-e2e` skip the Playwright E2E and visual regression tiers (and auto-build)
+- `--no-build` skip the automatic `npm run build` before Playwright tiers (exits non-zero if `dist/` is missing)
 - `--teardown` tear the harness down at the end
 
 ## What's running in the test network

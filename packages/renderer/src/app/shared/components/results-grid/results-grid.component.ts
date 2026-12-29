@@ -1223,7 +1223,7 @@ export class ResultsGridComponent implements OnChanges, OnDestroy {
     if (sel && sel.toString().length > 0) return;
 
     event.preventDefault();
-    this.copySelectedToClipboard();
+    void this.copySelectedToClipboard();
   }
 
   rowData: Record<string, unknown>[] = [];
@@ -1515,10 +1515,10 @@ export class ResultsGridComponent implements OnChanges, OnDestroy {
    *   - No rows selected → copy ALL displayed rows (Craig's request — pressing
    *     the button with no selection should never silently copy nothing).
    */
-  copySelectedToClipboard(formatOverride?: {
+  async copySelectedToClipboard(formatOverride?: {
     format?: 'tsv' | 'csv' | 'json';
     includeHeaders?: boolean;
-  }): void {
+  }): Promise<void> {
     if (!this.gridApi) return;
 
     const settings = this.settings.gridSettings();
@@ -1549,17 +1549,26 @@ export class ResultsGridComponent implements OnChanges, OnDestroy {
       header: col.getColDef().headerName || col.getColId(),
     }));
 
-    let text: string;
-    if (format === 'json') {
-      text = this.buildJsonClipboard(rows, colMeta);
-    } else if (format === 'csv') {
-      text = this.buildDelimitedClipboard(rows, colMeta, ',', includeHeaders);
-    } else {
-      text = this.buildDelimitedClipboard(rows, colMeta, '\t', includeHeaders);
-    }
+    await this.writeToClipboard(() => {
+      if (format === 'json') {
+        return this.buildJsonClipboard(rows, colMeta);
+      }
+      if (format === 'csv') {
+        return this.buildDelimitedClipboard(rows, colMeta, ',', includeHeaders);
+      }
+      return this.buildDelimitedClipboard(rows, colMeta, '\t', includeHeaders);
+    }, `Copied ${scopeLabel} to clipboard (${format.toUpperCase()})`);
+  }
 
-    navigator.clipboard.writeText(text);
-    this.notification.info(`Copied ${scopeLabel} to clipboard (${format.toUpperCase()})`);
+  private async writeToClipboard(getText: () => string, successMessage: string): Promise<void> {
+    try {
+      const text = getText();
+      await navigator.clipboard.writeText(text);
+      this.notification.info(successMessage);
+    } catch (error) {
+      const detail = error instanceof Error && error.message ? error.message : undefined;
+      this.notification.error('Failed to copy to clipboard', detail);
+    }
   }
 
   private collectAllDisplayedRows(): Record<string, unknown>[] {
@@ -1678,13 +1687,8 @@ export class ResultsGridComponent implements OnChanges, OnDestroy {
 
   async copyJson(): Promise<void> {
     if (!this.resultSet) return;
-    try {
-      const json = JSON.stringify(this.resultSet.rows, null, 2);
-      await navigator.clipboard.writeText(json);
-      this.notification.info('Results copied as JSON');
-    } catch {
-      this.notification.error('Failed to copy to clipboard');
-    }
+    const rows = this.resultSet.rows;
+    await this.writeToClipboard(() => JSON.stringify(rows, null, 2), 'Results copied as JSON');
   }
 
   async exportSqlInsert(): Promise<void> {
@@ -1715,8 +1719,7 @@ export class ResultsGridComponent implements OnChanges, OnDestroy {
       }
     } else {
       // Fallback: copy to clipboard
-      navigator.clipboard.writeText(sql);
-      this.notification.info('SQL INSERT statements copied to clipboard');
+      await this.writeToClipboard(() => sql, 'SQL INSERT statements copied to clipboard');
     }
   }
 
@@ -1800,36 +1803,30 @@ export class ResultsGridComponent implements OnChanges, OnDestroy {
     this.contextMenuCell = null;
   }
 
-  copyCellValue(): void {
-    if (this.contextMenuCell) {
-      const value = this.contextMenuCell.row[this.contextMenuCell.column];
-      navigator.clipboard.writeText(this.formatValueForClipboard(value));
-      this.notification.info('Cell value copied');
-    }
+  async copyCellValue(): Promise<void> {
+    const cell = this.contextMenuCell;
     this.closeContextMenu();
+    if (!cell) return;
+    const value = cell.row[cell.column];
+    await this.writeToClipboard(() => this.formatValueForClipboard(value), 'Cell value copied');
   }
 
-  copyRowAsJson(): void {
-    if (this.contextMenuCell) {
-      const json = JSON.stringify(this.contextMenuCell.row, null, 2);
-      navigator.clipboard.writeText(json);
-      this.notification.info('Row copied as JSON');
-    }
+  async copyRowAsJson(): Promise<void> {
+    const cell = this.contextMenuCell;
     this.closeContextMenu();
+    if (!cell) return;
+    await this.writeToClipboard(() => JSON.stringify(cell.row, null, 2), 'Row copied as JSON');
   }
 
-  copyRowAsSql(): void {
-    if (this.contextMenuCell && this.resultSet) {
-      const sql = buildSqlInsertStatement(
-        this.tableName,
-        this.resultSet.columns,
-        this.contextMenuCell.row,
-        this.engine
-      );
-      navigator.clipboard.writeText(sql);
-      this.notification.info('Row copied as INSERT statement');
-    }
+  async copyRowAsSql(): Promise<void> {
+    const cell = this.contextMenuCell;
+    const resultSet = this.resultSet;
     this.closeContextMenu();
+    if (!cell || !resultSet) return;
+    await this.writeToClipboard(
+      () => buildSqlInsertStatement(this.tableName, resultSet.columns, cell.row, this.engine),
+      'Row copied as INSERT statement'
+    );
   }
 
   filterByValue(): void {
@@ -1859,12 +1856,13 @@ export class ResultsGridComponent implements OnChanges, OnDestroy {
     return String(value);
   }
 
-  copyPreviewValue(): void {
+  async copyPreviewValue(): Promise<void> {
     const cell = this.selectedCell();
-    if (cell) {
-      navigator.clipboard.writeText(this.formatPreviewValue(cell.value));
-      this.notification.info('Value copied to clipboard');
-    }
+    if (!cell) return;
+    await this.writeToClipboard(
+      () => this.formatPreviewValue(cell.value),
+      'Value copied to clipboard'
+    );
   }
 
   // FK Navigation Methods
