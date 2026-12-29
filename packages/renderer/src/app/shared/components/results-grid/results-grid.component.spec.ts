@@ -148,28 +148,15 @@ function setContextMenuCell(
 }
 
 describe('ResultsGridComponent — clipboard operations await Promise & handle errors', () => {
-  let originalClipboardDescriptor: PropertyDescriptor | undefined;
   let writeTextMock: ReturnType<typeof vi.fn>;
 
   beforeEach(() => {
-    originalClipboardDescriptor = Object.getOwnPropertyDescriptor(
-      globalThis.navigator,
-      'clipboard'
-    );
     writeTextMock = vi.fn(() => Promise.resolve());
-    Object.defineProperty(globalThis.navigator, 'clipboard', {
-      value: { writeText: writeTextMock },
-      configurable: true,
-      writable: true,
-    });
+    vi.stubGlobal('navigator', { clipboard: { writeText: writeTextMock } });
   });
 
   afterEach(() => {
-    if (originalClipboardDescriptor) {
-      Object.defineProperty(globalThis.navigator, 'clipboard', originalClipboardDescriptor);
-    } else {
-      Reflect.deleteProperty(globalThis.navigator, 'clipboard');
-    }
+    vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
 
@@ -239,11 +226,7 @@ describe('ResultsGridComponent — clipboard operations await Promise & handle e
     });
 
     it('shows an error notification when navigator.clipboard is unavailable', async () => {
-      Object.defineProperty(globalThis.navigator, 'clipboard', {
-        value: undefined,
-        configurable: true,
-        writable: true,
-      });
+      vi.stubGlobal('navigator', { clipboard: undefined });
 
       const { component, notification } = createHarness();
       await component.copySelectedToClipboard();
