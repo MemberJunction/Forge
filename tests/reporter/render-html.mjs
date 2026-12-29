@@ -43,27 +43,62 @@ function fmtBytesMiB(bytes) {
   return (bytes / (1024 * 1024)).toFixed(0);
 }
 
+function formatList(items) {
+  if (items.length <= 1) return items[0] ?? '';
+  if (items.length === 2) return `${items[0]} and ${items[1]}`;
+  return `${items.slice(0, -1).join(', ')}, and ${items[items.length - 1]}`;
+}
+
 // Synopsis: short business-language paragraph derived from the run summary.
 function buildSynopsis(report) {
   const totals = report.totals;
-  if (totals.failed === 0 && totals.total > 0) {
-    const tiers = report.tiers
-      .filter((t) => t.status !== 'pending')
-      .map((t) => t.label)
-      .join(' and ');
-    return `All ${totals.total} regression checks passed across the ${tiers} tier${
-      report.tiers.filter((t) => t.status !== 'pending').length === 1 ? '' : 's'
-    }. No regressions detected since the last run.`;
-  }
+  const executedTiers = report.tiers.filter((t) => t.status !== 'pending');
+  const pendingTiers = report.tiers.filter((t) => t.status === 'pending');
+  const blockedTiers = pendingTiers.filter((t) => t.preconditionFailed);
+  const executedLabel = executedTiers.length
+    ? `${formatList(executedTiers.map((t) => t.label))} tier${executedTiers.length === 1 ? '' : 's'}`
+    : 'executed tiers';
+
   if (totals.failed > 0) {
     const failingTiers = report.tiers
       .filter((t) => t.totals?.failed > 0)
       .map((t) => `${t.label} (${t.totals.failed})`)
       .join(', ');
+    const pendingSuffix =
+      pendingTiers.length > 0
+        ? ` ${pendingTiers.length} tier${pendingTiers.length === 1 ? '' : 's'} did not run (${formatList(pendingTiers.map((t) => t.label))}).`
+        : '';
     return (
       `${totals.failed} of ${totals.total} regression checks failed. ` +
-      `Failures concentrated in: ${failingTiers}. See engineering details below.`
+      `Failures concentrated in: ${failingTiers}.${pendingSuffix} See engineering details below.`
     );
+  }
+  if (blockedTiers.length > 0) {
+    const blockedNames = formatList(blockedTiers.map((t) => t.label));
+    const passedPrefix =
+      totals.passed > 0
+        ? `${totals.passed} regression checks passed across the ${executedLabel}, but `
+        : '';
+    return (
+      `${passedPrefix}${blockedTiers.length} required tier${blockedTiers.length === 1 ? '' : 's'} ` +
+      `could not run (${blockedNames}). See tier notes below.`
+    );
+  }
+  if (pendingTiers.length > 0) {
+    const pendingNames = formatList(pendingTiers.map((t) => t.label));
+    if (totals.passed > 0) {
+      return (
+        `${totals.passed} regression checks passed across the ${executedLabel}; ` +
+        `${pendingTiers.length} tier${pendingTiers.length === 1 ? '' : 's'} did not run (${pendingNames}).`
+      );
+    }
+    return `No tests were executed in this run (${pendingTiers.length} tier${pendingTiers.length === 1 ? '' : 's'} skipped: ${pendingNames}).`;
+  }
+  if (totals.passed > 0) {
+    if (totals.skipped > 0) {
+      return `${totals.passed} of ${totals.total} regression checks passed across the ${executedLabel} (${totals.skipped} skipped).`;
+    }
+    return `All ${totals.total} regression checks passed across the ${executedLabel}. No regressions detected since the last run.`;
   }
   return 'No tests were executed in this run.';
 }
@@ -432,11 +467,21 @@ function renderTier(report, tier) {
   if (tier.status === 'pending') {
     // Pending tiers can't be running by definition, so no need to thread state.
     const runButton = tier.key ? renderRunButton('run-tier', { tier: tier.key }, { label: 'Run' }) : '';
+    const isBlocked = Boolean(tier.preconditionFailed);
+    const badge = isBlocked
+      ? '<span class="badge badge-fail">BLOCKED</span>'
+      : '<span class="badge badge-pending">PENDING</span>';
+    const skippedCount = tier.skippedSuites ?? tier.totals?.skipped ?? 0;
+    const skippedCountsHtml =
+      skippedCount > 0
+        ? `<span class="tier-counts"><span class="text-muted">${skippedCount} suite${skippedCount === 1 ? '' : 's'} skipped</span></span>`
+        : '';
     return `
-      <section class="tier tier-pending">
+      <section class="tier tier-pending${isBlocked ? ' tier-blocked' : ''}">
         <div class="tier-header">
           <h2>${escapeHtml(tier.label)}</h2>
-          <span class="badge badge-pending">PENDING</span>
+          ${skippedCountsHtml}
+          ${badge}
           ${runButton}
         </div>
         <p class="tier-note">${escapeHtml(tier.note ?? '')}</p>
@@ -1139,6 +1184,16 @@ pre {
   border: 1px solid var(--line);
   margin-bottom: var(--space-3);
   opacity: 0.65;
+}
+.tier-pending.tier-blocked {
+  opacity: 1;
+  border-left: 3px solid var(--fail);
+}
+.tier-pending.tier-blocked h2 {
+  color: var(--ink-primary);
+}
+.tier-pending.tier-blocked .tier-note {
+  color: var(--fail);
 }
 .tier-pending .tier-header {
   display: flex;
