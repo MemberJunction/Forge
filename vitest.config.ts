@@ -14,7 +14,7 @@ export default defineConfig({
   plugins: [tsconfigPaths()],
   test: {
     // Test discovery
-    include: ['packages/*/src/**/*.{test,spec}.ts'],
+    include: ['packages/*/src/**/*.{test,spec}.ts', 'tests/reporter/**/*.{test,spec}.mjs'],
     exclude: ['**/node_modules/**', '**/dist/**'],
 
     // Environment

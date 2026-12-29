@@ -1,19 +1,21 @@
 #!/usr/bin/env node
-// Orchestrator: runs the unit and integration tiers end-to-end, captures their
-// JSON output, normalizes the results, and writes a self-contained HTML report
-// to tests/reports/.
+// Orchestrator: runs the unit, integration, E2E, and visual tiers end-to-end,
+// captures their JSON output, normalizes the results, and writes a
+// self-contained HTML report to tests/reports/.
 //
 // Usage:
-//   node tests/reporter/build-report.mjs            # default: brings harness up, runs unit + integration + e2e, leaves harness running
-//   node tests/reporter/build-report.mjs --teardown # tear down harness when done
-//   node tests/reporter/build-report.mjs --no-harness  # skip integration tier
-//   node tests/reporter/build-report.mjs --no-e2e      # skip Playwright E2E tier
+//   node tests/reporter/build-report.mjs              # default: brings harness up, builds packages (turbo-cached), runs all 4 tiers
+//   node tests/reporter/build-report.mjs --teardown   # tear down harness when done
+//   node tests/reporter/build-report.mjs --no-harness # skip integration tier
+//   node tests/reporter/build-report.mjs --no-e2e     # skip Playwright E2E + Visual tiers (and auto-build)
+//   node tests/reporter/build-report.mjs --no-build   # skip automatic `npm run build` before Playwright tiers (fails if dist is missing)
 //
-// Exit code is 0 only if every executed tier passed.
+// Exit code is 0 only if every executed tier passed AND no required tier was
+// skipped due to a failed precondition.
 
 import { spawn } from 'node:child_process';
-import { mkdir, readFile, writeFile, copyFile } from 'node:fs/promises';
-import { existsSync, readFileSync } from 'node:fs';
+import { mkdir, readFile, writeFile, copyFile, rm } from 'node:fs/promises';
+import { existsSync, readFileSync, readdirSync, realpathSync } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -23,17 +25,38 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = join(HERE, '..', '..');
 const REPORTS_DIR = join(REPO_ROOT, 'tests', 'reports');
 const CACHE_DIR = join(REPORTS_DIR, '.cache');
+const USAGE =
+  'Usage: node tests/reporter/build-report.mjs [--no-harness] [--no-e2e] [--no-build] [--teardown]';
 
-const ARGS = parseArgs(process.argv.slice(2));
+export const REQUIRED_BUILD_ARTIFACTS = [
+  { label: 'packages/main/dist/index.js', relPath: join('packages', 'main', 'dist', 'index.js') },
+  { label: 'packages/preload/dist/index.js', relPath: join('packages', 'preload', 'dist', 'index.js') },
+  {
+    label: 'packages/renderer/dist/browser/index.html',
+    relPath: join('packages', 'renderer', 'dist', 'browser', 'index.html'),
+  },
+];
 
-async function main() {
-  await mkdir(CACHE_DIR, { recursive: true });
+export async function runFullReport(args, deps = {}) {
+  const {
+    repoRoot = REPO_ROOT,
+    reportsDir = REPORTS_DIR,
+    cacheDir = CACHE_DIR,
+    runFn = run,
+    getGitContextFn = () => getGitContext(repoRoot),
+    ensureHarnessUpFn = () => ensureHarnessUp(repoRoot, runFn, log),
+    tearDownHarnessFn = () => tearDownHarness(repoRoot, runFn, log, logError),
+    log = console.log,
+    logError = console.error,
+  } = deps;
+
+  await mkdir(cacheDir, { recursive: true });
 
   const startedAt = Date.now();
-  const git = await getGitContext();
+  const git = await getGitContextFn();
 
-  console.log('▶ MJ Forge regression run starting');
-  console.log(`  git: ${git.branch}@${git.commit}${git.dirty ? ' (dirty)' : ''}`);
+  log('▶ MJ Forge regression run starting');
+  log(`  git: ${git.branch}@${git.commit}${git.dirty ? ' (dirty)' : ''}`);
 
   const tiers = [];
 
@@ -41,125 +64,337 @@ async function main() {
   const unitResult = await runVitestTier({
     label: 'Unit',
     configFlag: [],
-    cacheFile: join(CACHE_DIR, 'unit.json'),
+    cacheFile: join(cacheDir, 'unit.json'),
+    repoRoot,
+    runFn,
+    log,
   });
   tiers.push(unitResult);
 
   // Tier 2: integration (skippable via --no-harness)
-  if (ARGS.harness) {
-    await ensureHarnessUp();
+  if (args.harness) {
+    await ensureHarnessUpFn();
     const integrationResult = await runVitestTier({
       label: 'Integration',
       configFlag: ['--config', 'vitest.integration.config.ts'],
-      cacheFile: join(CACHE_DIR, 'integration.json'),
+      cacheFile: join(cacheDir, 'integration.json'),
+      repoRoot,
+      runFn,
+      log,
     });
     tiers.push(integrationResult);
   } else {
-    tiers.push({
-      label: 'Integration',
-      status: 'pending',
-      note: 'Skipped via --no-harness (Docker network not started).',
-    });
+    tiers.push(
+      makePendingTier({
+        label: 'Integration',
+        tierKey: 'integration',
+        note: 'Skipped via --no-harness (Docker network not started).',
+        preconditionFailed: false,
+        repoRoot,
+      }),
+    );
   }
 
-  // Tier 3: E2E (Playwright + Electron)
-  if (ARGS.e2e) {
-    tiers.push(await runPlaywrightTier({ label: 'E2E (Playwright + Electron)', project: 'e2e', cacheName: 'e2e.json' }));
-  } else {
-    tiers.push({
-      label: 'E2E (Playwright + Electron)',
-      status: 'pending',
-      note: 'Skipped via --no-e2e.',
-    });
-  }
+  // Tiers 3 & 4: E2E + Visual regression (Playwright + Electron)
+  if (args.e2e) {
+    let buildError = null;
+    if (args.build) {
+      const buildResult = await ensureAppBuilt({ repoRoot, runFn, log });
+      if (!buildResult.ok) {
+        buildError = buildResult.reason;
+      }
+    } else {
+      const missing = getMissingBuildArtifacts(repoRoot);
+      if (missing.length > 0) {
+        buildError = `Missing build outputs (${missing.join(', ')}) with --no-build. Run \`npm run build\` first or omit --no-build.`;
+      }
+    }
 
-  // Tier 4: Visual regression
-  if (ARGS.e2e) {
-    tiers.push(await runPlaywrightTier({ label: 'Visual regression', project: 'visual', cacheName: 'visual.json' }));
+    if (buildError) {
+      const note = `Skipped — ${buildError}`;
+      tiers.push(
+        makePendingTier({
+          label: 'E2E (Playwright + Electron)',
+          tierKey: 'e2e',
+          note,
+          preconditionFailed: true,
+          repoRoot,
+        }),
+      );
+      tiers.push(
+        makePendingTier({
+          label: 'Visual regression',
+          tierKey: 'visual',
+          note,
+          preconditionFailed: true,
+          repoRoot,
+        }),
+      );
+    } else {
+      tiers.push(
+        await runPlaywrightTier({
+          label: 'E2E (Playwright + Electron)',
+          project: 'e2e',
+          cacheName: 'e2e.json',
+          repoRoot,
+          cacheDir,
+          runFn,
+          log,
+        }),
+      );
+      tiers.push(
+        await runPlaywrightTier({
+          label: 'Visual regression',
+          project: 'visual',
+          cacheName: 'visual.json',
+          repoRoot,
+          cacheDir,
+          runFn,
+          log,
+        }),
+      );
+    }
   } else {
-    tiers.push({
-      label: 'Visual regression',
-      status: 'pending',
-      note: 'Skipped via --no-e2e.',
-    });
+    tiers.push(
+      makePendingTier({
+        label: 'E2E (Playwright + Electron)',
+        tierKey: 'e2e',
+        note: 'Skipped via --no-e2e.',
+        preconditionFailed: false,
+        repoRoot,
+      }),
+    );
+    tiers.push(
+      makePendingTier({
+        label: 'Visual regression',
+        tierKey: 'visual',
+        note: 'Skipped via --no-e2e.',
+        preconditionFailed: false,
+        repoRoot,
+      }),
+    );
   }
 
   const durationMs = Date.now() - startedAt;
   const totals = aggregateTotals(tiers);
+  const exitCode = computeExitCode(totals, tiers);
+  const resultLine = formatResultLine(totals, durationMs, tiers);
 
   const report = { startedAt, durationMs, git, totals, tiers };
   const html = renderReportHtml(report);
-  const reportPath = await writeReport(html, startedAt);
+  const reportPath = await writeReport(html, startedAt, reportsDir);
 
-  console.log('');
-  console.log(`▶ Result: ${totals.passed} passed, ${totals.failed} failed, ${totals.skipped} skipped (${formatMs(durationMs)})`);
-  console.log(`▶ Report: ${reportPath}`);
-  console.log(`         file://${reportPath}`);
+  log('');
+  log(resultLine);
+  if (exitCode !== 0 && totals.failed === 0) {
+    logError('▶ Failing run: required tier(s) could not run due to failed preconditions.');
+  }
+  log(`▶ Report: ${reportPath}`);
+  log(`         file://${reportPath}`);
 
-  if (ARGS.teardown) {
-    await tearDownHarness();
+  if (args.teardown) {
+    await tearDownHarnessFn();
   }
 
-  process.exit(totals.failed > 0 ? 1 : 0);
+  return { exitCode, totals, tiers, report, reportPath, resultLine };
+}
+
+async function main(argv = process.argv.slice(2)) {
+  let args;
+  try {
+    args = parseArgs(argv);
+  } catch (err) {
+    console.error(err?.message ?? String(err));
+    return 2;
+  }
+  if (args.help) {
+    console.log(USAGE);
+    return 0;
+  }
+  const outcome = await runFullReport(args);
+  return outcome.exitCode;
 }
 
 // ---- args ----
 
-function parseArgs(argv) {
-  const args = { harness: true, teardown: false, e2e: true };
+export function parseArgs(argv) {
+  const args = { harness: true, teardown: false, e2e: true, build: true, help: false };
   for (const a of argv) {
     if (a === '--no-harness') args.harness = false;
     else if (a === '--no-e2e') args.e2e = false;
+    else if (a === '--no-build') args.build = false;
     else if (a === '--teardown') args.teardown = true;
-    else if (a === '--help' || a === '-h') {
-      console.log('Usage: node tests/reporter/build-report.mjs [--no-harness] [--no-e2e] [--teardown]');
-      process.exit(0);
-    } else {
-      console.error(`unknown flag: ${a}`);
-      process.exit(2);
-    }
+    else if (a === '--help' || a === '-h') args.help = true;
+    else throw new Error(`unknown flag: ${a}`);
   }
   return args;
 }
 
+// ---- pending tier accounting & summary ----
+
+function countSpecFilesRecursive(dir, excludeDirNames = new Set()) {
+  if (!existsSync(dir)) return 0;
+  let count = 0;
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (entry.isDirectory()) {
+      if (excludeDirNames.has(entry.name)) continue;
+      count += countSpecFilesRecursive(join(dir, entry.name), excludeDirNames);
+    } else if (entry.isFile() && entry.name.endsWith('.spec.ts')) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+export function countTierSuites(tierKey, repoRoot = REPO_ROOT) {
+  if (tierKey === 'integration') {
+    return countSpecFilesRecursive(join(repoRoot, 'tests', 'integration'));
+  }
+  if (tierKey === 'e2e') {
+    return countSpecFilesRecursive(join(repoRoot, 'tests', 'e2e'), new Set(['visual']));
+  }
+  if (tierKey === 'visual') {
+    return countSpecFilesRecursive(join(repoRoot, 'tests', 'e2e', 'visual'));
+  }
+  return 0;
+}
+
+export function makePendingTier({
+  label,
+  tierKey,
+  note,
+  preconditionFailed = false,
+  repoRoot = REPO_ROOT,
+  suiteCount,
+}) {
+  const skippedSuites = suiteCount ?? Math.max(1, countTierSuites(tierKey, repoRoot));
+  return {
+    label,
+    status: 'pending',
+    note,
+    preconditionFailed,
+    skippedSuites,
+    totals: { passed: 0, failed: 0, skipped: skippedSuites, total: skippedSuites },
+  };
+}
+
+export function computeExitCode(totals, tiers) {
+  if (totals.failed > 0) return 1;
+  if (tiers.some((t) => t.preconditionFailed)) return 1;
+  return 0;
+}
+
+export function formatResultLine(totals, durationMs, tiers) {
+  const base = `▶ Result: ${totals.passed} passed, ${totals.failed} failed, ${totals.skipped} skipped (${formatMs(durationMs)})`;
+  const pending = tiers.filter((t) => t.status === 'pending');
+  if (pending.length === 0) return base;
+
+  const grouped = new Map();
+  for (const t of pending) {
+    const note = t.note ?? 'Skipped.';
+    if (!grouped.has(note)) grouped.set(note, []);
+    const count = t.skippedSuites ?? t.totals?.skipped ?? 1;
+    grouped.get(note).push(`${t.label} (${count} ${count === 1 ? 'suite' : 'suites'})`);
+  }
+  const details = Array.from(grouped.entries())
+    .map(([note, tierList]) => `${tierList.join(', ')} [${note}]`)
+    .join('; ');
+
+  return `${base} — ${pending.length} ${pending.length === 1 ? 'tier' : 'tiers'} skipped: ${details}`;
+}
+
 // ---- git ----
 
-async function getGitContext() {
-  const branch = (await runCapture('git', ['rev-parse', '--abbrev-ref', 'HEAD'], REPO_ROOT)).stdout.trim();
-  const commit = (await runCapture('git', ['rev-parse', '--short', 'HEAD'], REPO_ROOT)).stdout.trim();
-  const dirty = (await runCapture('git', ['status', '--porcelain'], REPO_ROOT)).stdout.trim().length > 0;
+async function getGitContext(repoRoot = REPO_ROOT) {
+  const branch = (await runCapture('git', ['rev-parse', '--abbrev-ref', 'HEAD'], repoRoot)).stdout.trim();
+  const commit = (await runCapture('git', ['rev-parse', '--short', 'HEAD'], repoRoot)).stdout.trim();
+  const dirty = (await runCapture('git', ['status', '--porcelain'], repoRoot)).stdout.trim().length > 0;
   return { branch, commit, dirty };
 }
 
 // ---- harness ----
 
-async function ensureHarnessUp() {
-  console.log('▶ Bringing test harness up (idempotent)…');
-  const ensureKey = await run('node', ['tests/scripts/ensure-ssh-key.mjs'], REPO_ROOT);
+async function ensureHarnessUp(repoRoot = REPO_ROOT, runFn = run, log = console.log) {
+  log('▶ Bringing test harness up (idempotent)…');
+  const ensureKey = await runFn('node', ['tests/scripts/ensure-ssh-key.mjs'], repoRoot);
   if (ensureKey.code !== 0) throw new Error('ensure-ssh-key.mjs failed');
 
-  const up = await run(
+  const up = await runFn(
     'docker',
     ['compose', '-f', 'tests/docker-compose.test.yml', 'up', '-d', '--wait'],
-    REPO_ROOT,
+    repoRoot,
   );
   if (up.code !== 0) throw new Error('docker compose up --wait failed');
 }
 
-async function tearDownHarness() {
-  console.log('▶ Tearing harness down…');
-  const down = await run(
+async function tearDownHarness(
+  repoRoot = REPO_ROOT,
+  runFn = run,
+  log = console.log,
+  logError = console.error,
+) {
+  log('▶ Tearing harness down…');
+  const down = await runFn(
     'docker',
     ['compose', '-f', 'tests/docker-compose.test.yml', 'down', '-v'],
-    REPO_ROOT,
+    repoRoot,
   );
-  if (down.code !== 0) console.error('docker compose down -v failed (continuing)');
+  if (down.code !== 0) logError('docker compose down -v failed (continuing)');
+}
+
+// ---- auto-build for Playwright tiers ----
+
+export function getMissingBuildArtifacts(repoRoot = REPO_ROOT) {
+  return REQUIRED_BUILD_ARTIFACTS.filter(({ relPath }) => !existsSync(join(repoRoot, relPath))).map(
+    ({ label }) => label,
+  );
+}
+
+export async function ensureAppBuilt({ repoRoot = REPO_ROOT, runFn = run, log = console.log } = {}) {
+  log('▶ Building packages for Playwright tiers (npm run build)…');
+  let result;
+  try {
+    result = await runFn('npm', ['run', 'build'], repoRoot);
+  } catch (err) {
+    return {
+      ok: false,
+      code: 1,
+      missing: getMissingBuildArtifacts(repoRoot),
+      reason: `Auto-build (\`npm run build\`) failed to start: ${err?.message ?? err}.`,
+    };
+  }
+  if (result.code !== 0) {
+    return {
+      ok: false,
+      code: result.code,
+      missing: getMissingBuildArtifacts(repoRoot),
+      reason: `Auto-build (\`npm run build\`) failed with exit code ${result.code}.`,
+    };
+  }
+  const missing = getMissingBuildArtifacts(repoRoot);
+  if (missing.length > 0) {
+    return {
+      ok: false,
+      code: 0,
+      missing,
+      reason: `Auto-build (\`npm run build\`) succeeded, but required outputs are still missing: ${missing.join(', ')}.`,
+    };
+  }
+  return { ok: true, code: 0, missing: [] };
 }
 
 // ---- vitest tier runner ----
 
-async function runVitestTier({ label, configFlag, cacheFile }) {
-  console.log(`▶ Running ${label} tests…`);
+async function runVitestTier({
+  label,
+  configFlag,
+  cacheFile,
+  repoRoot = REPO_ROOT,
+  runFn = run,
+  log = console.log,
+}) {
+  log(`▶ Running ${label} tests…`);
+  await rm(cacheFile, { force: true });
   const startedAt = Date.now();
   const args = [
     'vitest', 'run',
@@ -168,7 +403,7 @@ async function runVitestTier({ label, configFlag, cacheFile }) {
     '--reporter=json',
     `--outputFile=${cacheFile}`,
   ];
-  const { code } = await run('npx', args, REPO_ROOT);
+  const { code } = await runFn('npx', args, repoRoot);
   const durationMs = Date.now() - startedAt;
 
   if (!existsSync(cacheFile)) {
@@ -192,7 +427,7 @@ async function runVitestTier({ label, configFlag, cacheFile }) {
   }
 
   const json = JSON.parse(await readFile(cacheFile, 'utf8'));
-  const tier = normalizeVitestJson(label, json);
+  const tier = normalizeVitestJson(label, json, repoRoot);
   // If vitest itself failed but reported zero failures (e.g. crash), surface as failure.
   if (code !== 0 && tier.totals.failed === 0) {
     tier.status = 'failed';
@@ -215,29 +450,38 @@ async function runVitestTier({ label, configFlag, cacheFile }) {
 
 // ---- playwright tier ----
 
-const RENDERER_INDEX = join(REPO_ROOT, 'packages', 'renderer', 'dist', 'browser', 'index.html');
-const MAIN_ENTRY = join(REPO_ROOT, 'packages', 'main', 'dist', 'index.js');
-
-async function runPlaywrightTier({ label, project, cacheName }) {
-  if (!existsSync(RENDERER_INDEX) || !existsSync(MAIN_ENTRY)) {
-    return {
+async function runPlaywrightTier({
+  label,
+  project,
+  cacheName,
+  repoRoot = REPO_ROOT,
+  cacheDir = CACHE_DIR,
+  runFn = run,
+  log = console.log,
+}) {
+  const missing = getMissingBuildArtifacts(repoRoot);
+  if (missing.length > 0) {
+    return makePendingTier({
       label,
-      status: 'pending',
-      note: 'Skipped — packages/{main,renderer}/dist not built. Run `npm run build` first.',
-    };
+      tierKey: project,
+      note: `Skipped — missing build outputs (${missing.join(', ')}). Run \`npm run build\` first.`,
+      preconditionFailed: true,
+      repoRoot,
+    });
   }
-  const cacheFile = join(CACHE_DIR, cacheName);
-  console.log(`▶ Running ${label}…`);
+  const cacheFile = join(cacheDir, cacheName);
+  await rm(cacheFile, { force: true });
+  log(`▶ Running ${label}…`);
   const startedAt = Date.now();
-  const { code } = await run(
+  const { code } = await runFn(
     'npx',
     [
       'playwright', 'test',
       `--project=${project}`,
       `--reporter=list,json`,
-      `--output=${join(CACHE_DIR, 'playwright-' + project)}`,
+      `--output=${join(cacheDir, 'playwright-' + project)}`,
     ],
-    REPO_ROOT,
+    repoRoot,
     { PLAYWRIGHT_JSON_OUTPUT_FILE: cacheFile },
   );
   const durationMs = Date.now() - startedAt;
@@ -262,7 +506,7 @@ async function runPlaywrightTier({ label, project, cacheName }) {
     };
   }
   const json = JSON.parse(await readFile(cacheFile, 'utf8'));
-  const tier = normalizePlaywrightJson(label, json);
+  const tier = normalizePlaywrightJson(label, json, repoRoot);
   if (code !== 0 && tier.totals.failed === 0) {
     tier.status = 'failed';
     tier.totals.failed = 1;
@@ -282,11 +526,11 @@ async function runPlaywrightTier({ label, project, cacheName }) {
   return tier;
 }
 
-function normalizePlaywrightJson(label, json) {
+function normalizePlaywrightJson(label, json, repoRoot = REPO_ROOT) {
   // Playwright JSON nests: suites[file].(suites[describe])*.specs[spec].tests[].results[]
   // Walk recursively and collect a flat list of (file, fullTitle, result).
   const flat = [];
-  walkSuites(json.suites ?? [], [], flat);
+  walkSuites(json.suites ?? [], [], flat, repoRoot);
   // Group by file.
   const byFile = new Map();
   for (const item of flat) {
@@ -309,7 +553,7 @@ function normalizePlaywrightJson(label, json) {
     });
     tierDuration += suiteDuration;
     suites.push({
-      name: relative(REPO_ROOT, file),
+      name: relative(repoRoot, file),
       durationMs: suiteDuration,
       totals: countByStatus(tests),
       tests,
@@ -331,7 +575,7 @@ function normalizePlaywrightJson(label, json) {
   };
 }
 
-function walkSuites(suites, ancestors, out) {
+function walkSuites(suites, ancestors, out, repoRoot = REPO_ROOT) {
   for (const s of suites) {
     const trail = s.title ? [...ancestors, s.title] : ancestors;
     for (const spec of s.specs ?? []) {
@@ -352,15 +596,13 @@ function walkSuites(suites, ancestors, out) {
         // Playwright JSON file paths are relative to testDir (tests/e2e), so
         // visual specs arrive as "visual/<spec>.spec.ts" — match accordingly.
         screenshots: /^visual\//.test(file)
-          ? collectStaticScreenshots(file, spec.title, result)
+          ? collectStaticScreenshots(file, spec.title, result, repoRoot)
           : undefined,
       });
     }
-    if (s.suites?.length) walkSuites(s.suites, trail, out);
+    if (s.suites?.length) walkSuites(s.suites, trail, out, repoRoot);
   }
 }
-
-const SNAPSHOT_ROOT = join(REPO_ROOT, 'tests', '__snapshots__', 'visual');
 
 function snapshotNameFromTitle(title) {
   return String(title).toLowerCase().trim().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') + '.png';
@@ -376,10 +618,11 @@ function fileToDataUrl(absPath) {
   }
 }
 
-function collectStaticScreenshots(specFile, title, result) {
+function collectStaticScreenshots(specFile, title, result, repoRoot = REPO_ROOT) {
   const out = {};
   const specName = specFile.split('/').pop() || 'spec';
-  const baselineAbs = join(SNAPSHOT_ROOT, specName, snapshotNameFromTitle(title));
+  const snapshotRoot = join(repoRoot, 'tests', '__snapshots__', 'visual');
+  const baselineAbs = join(snapshotRoot, specName, snapshotNameFromTitle(title));
   const baseline = fileToDataUrl(baselineAbs);
   if (baseline) out.baseline = baseline;
   for (const a of result?.attachments ?? []) {
@@ -404,7 +647,7 @@ function normalizePwStatus(s) {
 
 // ---- normalizers ----
 
-function normalizeVitestJson(label, json) {
+function normalizeVitestJson(label, json, repoRoot = REPO_ROOT) {
   const suites = (json.testResults ?? []).map((file) => {
     const tests = (file.assertionResults ?? []).map((t) => ({
       fullName: t.fullName,
@@ -414,7 +657,7 @@ function normalizeVitestJson(label, json) {
     }));
     const totals = countByStatus(tests);
     return {
-      name: relative(REPO_ROOT, file.name),
+      name: relative(repoRoot, file.name),
       durationMs: file.endTime - file.startTime,
       totals,
       tests,
@@ -445,25 +688,30 @@ function countByStatus(tests) {
   return totals;
 }
 
-function aggregateTotals(tiers) {
+export function aggregateTotals(tiers) {
   const totals = { passed: 0, failed: 0, skipped: 0, total: 0 };
   for (const t of tiers) {
-    if (!t.totals) continue;
-    totals.passed += t.totals.passed;
-    totals.failed += t.totals.failed;
-    totals.skipped += t.totals.skipped;
-    totals.total += t.totals.total;
+    if (t.totals) {
+      totals.passed += t.totals.passed;
+      totals.failed += t.totals.failed;
+      totals.skipped += t.totals.skipped;
+      totals.total += t.totals.total;
+    } else if (t.status === 'pending') {
+      const skippedCount = Math.max(1, t.skippedSuites ?? 1);
+      totals.skipped += skippedCount;
+      totals.total += skippedCount;
+    }
   }
   return totals;
 }
 
 // ---- write ----
 
-async function writeReport(html, startedAt) {
-  await mkdir(REPORTS_DIR, { recursive: true });
+async function writeReport(html, startedAt, reportsDir = REPORTS_DIR) {
+  await mkdir(reportsDir, { recursive: true });
   const ts = new Date(startedAt).toISOString().replace(/[:.]/g, '-').replace(/Z$/, '');
-  const versioned = join(REPORTS_DIR, `report-${ts}.html`);
-  const latest = join(REPORTS_DIR, 'latest.html');
+  const versioned = join(reportsDir, `report-${ts}.html`);
+  const latest = join(reportsDir, 'latest.html');
   await writeFile(versioned, html, 'utf8');
   await copyFile(versioned, latest);
   return versioned;
@@ -500,7 +748,20 @@ function formatMs(ms) {
   return `${(ms / 1000).toFixed(2)}s`;
 }
 
-main().catch((err) => {
-  console.error('▶ build-report.mjs crashed:', err);
-  process.exit(2);
-});
+function isDirectExecution() {
+  if (!process.argv[1]) return false;
+  try {
+    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+}
+
+if (isDirectExecution()) {
+  main()
+    .then((code) => process.exit(code))
+    .catch((err) => {
+      console.error('▶ build-report.mjs crashed:', err);
+      process.exit(2);
+    });
+}
